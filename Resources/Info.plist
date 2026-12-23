@@ -8,6 +8,8 @@
     <string>RopyGlass</string>
     <key>CFBundleExecutable</key>
     <string>RopyGlass</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.ropy.glass</string>
     <key>CFBundleInfoDictionaryVersion</key>

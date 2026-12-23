@@ -3,18 +3,19 @@ import SwiftUI
 
 @MainActor
 final class FloatingGlassPanel: NSPanel, NSWindowDelegate {
-    /// 16pt transparent breathing margin around islands so per-island drop shadows never clip at NSPanel bounds.
-    static let shadowMargin: CGFloat = 16
+    /// 22pt transparent breathing margin around islands so per-island drop shadows never clip at NSPanel bounds.
+    static let shadowMargin: CGFloat = 22
     static let islandGap: CGFloat = 14
     static let historyIslandWidth: CGFloat = 430
     static let previewIslandWidth: CGFloat = 400
 
     static var baseWidth: CGFloat { historyIslandWidth + shadowMargin * 2 }
     static var expandedWidth: CGFloat { historyIslandWidth + islandGap + previewIslandWidth + shadowMargin * 2 }
-    static let defaultHeight: CGFloat = 602
+    static let defaultHeight: CGFloat = 614
     static let islandCornerRadius: CGFloat = 22
 
     private let appState: AppState
+    private var hideTask: Task<Void, Never>?
     var isShown: Bool = false
 
     init<Content: View>(appState: AppState, @ViewBuilder rootView: () -> Content) {
@@ -67,6 +68,10 @@ final class FloatingGlassPanel: NSPanel, NSWindowDelegate {
     }
 
     func showPanel() {
+        hideTask?.cancel()
+        hideTask = nil
+
+        let wasVisible = isShown && isVisible
         appState.prepareForDisplay()
 
         let targetWidth = (appState.isPreviewOpen && !appState.isShowingSettings) ? Self.expandedWidth : Self.baseWidth
@@ -96,20 +101,41 @@ final class FloatingGlassPanel: NSPanel, NSWindowDelegate {
             setFrame(NSRect(x: x, y: y, width: targetWidth, height: h), display: true)
         }
 
+        if !wasVisible {
+            appState.isPanelPresented = false
+        }
         orderFrontRegardless()
+        contentView?.layoutSubtreeIfNeeded()
         makeKey()
         isShown = true
         installOutsideClickMonitor()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
+            guard let self, self.isShown else { return }
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                self.appState.isPanelPresented = true
+            }
+        }
     }
 
     func hidePanel() {
         guard isShown else { return }
-        orderOut(nil)
         isShown = false
         removeOutsideClickMonitor()
-        appState.isEditingText = false
-        appState.pendingClearAction = nil
-        appState.isShowingSettings = false
+        hideTask?.cancel()
+
+        withAnimation(.easeOut(duration: 0.11)) {
+            appState.isPanelPresented = false
+        }
+
+        hideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard let self, !Task.isCancelled, !self.isShown else { return }
+            self.orderOut(nil)
+            self.appState.isEditingText = false
+            self.appState.pendingClearAction = nil
+            self.appState.isShowingSettings = false
+        }
     }
 
     func focusPanel() {

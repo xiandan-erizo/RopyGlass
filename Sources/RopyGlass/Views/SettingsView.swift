@@ -75,19 +75,22 @@ struct SettingsView: View {
                                     .font(.system(size: 12, weight: .medium))
                             }
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
                             .background(Capsule().fill(Color.primary.opacity(0.08)))
                             .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactileMicroButtonStyle(pressedScale: 0.94))
                         Spacer()
                     }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
 
-                Divider().opacity(0.18)
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 12)
 
                 Form {
                     Section("通用") {
@@ -122,6 +125,15 @@ struct SettingsView: View {
                     Section("外观") {
                         row("square.on.square", "悬浮分岛布局") {
                             Toggle("", isOn: $appState.useMultiIslandLayout).labelsHidden()
+                        }
+                        row("sparkles", "玻璃质感") {
+                            Picker("", selection: $appState.useClearGlassStyle) {
+                                Text("标准").tag(false)
+                                Text("清透").tag(true)
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .frame(width: 112)
                         }
                     }
 

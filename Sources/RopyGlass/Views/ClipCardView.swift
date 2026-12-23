@@ -13,6 +13,7 @@ struct ClipCardView: View {
     let onDelete: () -> Void
 
     @State private var isHovered = false
+    @Environment(\.colorScheme) private var colorScheme
 
     private var cardRadius: CGFloat { compactGrid ? 13 : 11 }
 
@@ -26,6 +27,18 @@ struct ClipCardView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(cardBackground)
+        .overlay(alignment: .leading) {
+            if !compactGrid {
+                Capsule()
+                    .fill(Color.accentColor)
+                    .frame(width: 2.5, height: isSelected ? 18 : 6)
+                    .opacity(isSelected ? 0.92 : 0)
+                    .padding(.leading, 3)
+                    .allowsHitTesting(false)
+            }
+        }
+        .animation(.easeOut(duration: 0.14), value: isSelected)
+        .animation(.easeOut(duration: 0.12), value: isHovered)
         .contentShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
         .onHover { hovering in
             isHovered = hovering
@@ -39,19 +52,58 @@ struct ClipCardView: View {
     @ViewBuilder
     private var cardBackground: some View {
         let shape = RoundedRectangle(cornerRadius: cardRadius, style: .continuous)
+        let colorTint: Color? = (compactGrid && item.kind == .color)
+            ? item.colorHex.flatMap(ClipClassifier.nsColor(fromHex:)).map { Color(nsColor: $0) }
+            : nil
+
         if isSelected {
             shape
-                .fill(Color.primary.opacity(0.12))
+                .fill(Color.primary.opacity(colorScheme == .dark ? 0.13 : 0.085))
+                .overlay {
+                    if let colorTint {
+                        shape.fill(colorTint.opacity(0.08))
+                    }
+                }
                 .overlay(
-                    shape.strokeBorder(Color.white.opacity(0.15), lineWidth: 0.6)
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(colorScheme == .dark ? 0.22 : 0.55),
+                                Color.white.opacity(colorScheme == .dark ? 0.05 : 0.15)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.6
+                    )
                 )
         } else if isHovered {
-            shape.fill(Color.primary.opacity(0.065))
+            shape
+                .fill(Color.primary.opacity(colorScheme == .dark ? 0.068 : 0.048))
+                .overlay {
+                    if let colorTint {
+                        shape.fill(colorTint.opacity(0.07))
+                    }
+                }
         } else if compactGrid {
             shape
-                .fill(Color.primary.opacity(0.04))
+                .fill(Color.primary.opacity(colorScheme == .dark ? 0.042 : 0.035))
+                .overlay {
+                    if let colorTint {
+                        shape.fill(
+                            LinearGradient(
+                                colors: [colorTint.opacity(0.11), colorTint.opacity(0.02)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                    }
+                }
                 .overlay(
-                    shape.strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
+                    shape.strokeBorder(
+                        Color.white.opacity(colorScheme == .dark ? 0.08 : 0.26),
+                        lineWidth: 0.5
+                    )
                 )
         } else {
             // Keep minimal alpha so macOS .onHover hit-testing fires reliably without creating boxy cards.
@@ -80,7 +132,8 @@ struct ClipCardView: View {
                 }
             }
         }
-        .padding(.horizontal, 11)
+        .padding(.leading, item.kind == .image ? 11 : 12)
+        .padding(.trailing, 11)
         .padding(.vertical, item.kind == .image ? 8 : 8.5)
     }
 
@@ -89,7 +142,7 @@ struct ClipCardView: View {
     private var gridLayout: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 5) {
-                sourceIconView(size: 14)
+                gridHeaderIcon
                 Text(item.relativeTimeString)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.tertiary)
@@ -104,24 +157,54 @@ struct ClipCardView: View {
                         .foregroundStyle(.yellow)
                 }
                 Spacer(minLength: 2)
-                if isHovered {
-                    hoverActionsRow
-                } else if index < 9 {
-                    shortcutLabel
-                }
+                trailingAccessory
             }
 
             if item.kind == .image {
-                imageCardContent(height: 82)
+                imageCardContent(height: 64)
+            } else if item.kind == .color, let hex = item.colorHex, let nsColor = ClipClassifier.nsColor(fromHex: hex) {
+                HStack(spacing: 8) {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(nsColor: nsColor))
+                        .frame(width: 30, height: 30)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.32), lineWidth: 0.7)
+                        )
+                        .shadow(color: Color(nsColor: nsColor).opacity(0.38), radius: 5, x: 0, y: 1.5)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(hex)
+                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                            .lineLimit(1)
+                        if let rgb = ClipClassifier.rgbComponents(fromHex: hex) {
+                            Text("\(rgb.r), \(rgb.g), \(rgb.b)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .padding(.top, 4)
             } else {
                 primaryBody
             }
         }
         .padding(10)
-        .frame(minHeight: 88, alignment: .topLeading)
+        .frame(height: 102, alignment: .topLeading)
     }
 
     // MARK: - Subviews
+
+    @ViewBuilder
+    private var gridHeaderIcon: some View {
+        if item.kind == .file, let first = item.filePaths.first {
+            Image(nsImage: AppIconCache.shared.fileIcon(forPath: first))
+                .resizable()
+                .frame(width: 15, height: 15)
+        } else {
+            sourceIconView(size: 14)
+        }
+    }
 
     @ViewBuilder
     private var leadingVisual: some View {
@@ -133,17 +216,37 @@ struct ClipCardView: View {
                     .frame(width: 24, height: 24)
                     .overlay(
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8)
+                            .strokeBorder(Color.white.opacity(0.34), lineWidth: 0.8)
                     )
+                    .shadow(color: Color(nsColor: nsColor).opacity(0.42), radius: 5, x: 0, y: 1.5)
             } else {
                 sourceIconView(size: 20)
             }
         case .file:
-            Image(systemName: item.filePaths.count > 1 ? "doc.on.doc.fill" : "doc.fill")
-                .font(.system(size: 13))
-                .foregroundStyle(Color.accentColor)
+            if let first = item.filePaths.first {
+                ZStack(alignment: .bottomTrailing) {
+                    Image(nsImage: AppIconCache.shared.fileIcon(forPath: first))
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 24, height: 24)
+                    if item.filePaths.count > 1 {
+                        Text("\(item.filePaths.count)")
+                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 3.5)
+                            .padding(.vertical, 0.5)
+                            .background(Capsule().fill(Color.accentColor))
+                            .offset(x: 3, y: 2)
+                    }
+                }
                 .frame(width: 24, height: 24)
-                .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            } else {
+                Image(systemName: "doc.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 24, height: 24)
+                    .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
         default:
             sourceIconView(size: 20)
                 .frame(width: 24, height: 24)
@@ -155,6 +258,7 @@ struct ClipCardView: View {
         if let appIcon = AppIconCache.shared.icon(forBundleID: item.sourceAppBundleID) {
             Image(nsImage: appIcon)
                 .resizable()
+                .interpolation(.high)
                 .frame(width: size, height: size)
                 .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
         } else {
@@ -178,22 +282,22 @@ struct ClipCardView: View {
             Text(item.previewSnippet)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.primary)
-                .lineLimit(1)
+                .lineLimit(compactGrid ? 2 : 1)
 
         case .code:
             Text(item.previewSnippet)
                 .font(.system(size: 11.5, design: .monospaced))
                 .foregroundStyle(.primary.opacity(0.92))
-                .lineLimit(compactGrid ? 4 : 2)
+                .lineLimit(compactGrid ? 3 : 2)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .background(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(Color.black.opacity(0.16))
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.055))
                         .overlay(
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.06), lineWidth: 0.5)
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
                         )
                 )
 
@@ -202,7 +306,7 @@ struct ClipCardView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(.primary)
                 .lineSpacing(1.5)
-                .lineLimit(compactGrid ? 4 : 2)
+                .lineLimit(compactGrid ? 3 : 2)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
         case .image:
@@ -279,11 +383,14 @@ struct ClipCardView: View {
 
     private var metaSummaryText: String {
         var parts: [String] = [item.relativeTimeString]
+        if item.kind == .color, let hex = item.colorHex, let rgb = ClipClassifier.rgbComponents(fromHex: hex) {
+            parts.append("RGB(\(rgb.r), \(rgb.g), \(rgb.b))")
+        }
         if let appName = item.sourceAppName, !appName.isEmpty {
             parts.append(appName)
         }
         switch item.kind {
-        case .richText, .code, .color:
+        case .richText, .code:
             parts.append(item.kind.badgeLabel)
         default:
             break
@@ -294,21 +401,39 @@ struct ClipCardView: View {
     @ViewBuilder
     private func imageCardContent(height: CGFloat) -> some View {
         if let sidecar = item.sidecarFilename {
+            let showBadge = isHovered || isSelected
             ZStack(alignment: .bottomTrailing) {
                 AsyncThumbnailView(url: database.sidecarURL(for: sidecar), height: height)
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.6)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(colorScheme == .dark ? 0.18 : 0.45),
+                                        Color.white.opacity(0.06)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.6
+                            )
                     )
 
                 Text("\(item.imageWidth)×\(item.imageHeight) · \(item.formattedByteSize)")
                     .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.black.opacity(0.55), in: Capsule())
+                    .foregroundStyle(.white.opacity(0.94))
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        Capsule()
+                            .fill(Color.black.opacity(0.52))
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5))
+                    )
                     .padding(6)
+                    .opacity(showBadge ? 1 : 0)
+                    .scaleEffect(showBadge ? 1 : 0.94, anchor: .bottomTrailing)
+                    .allowsHitTesting(false)
             }
         } else {
             Text(item.previewSnippet)
@@ -316,12 +441,18 @@ struct ClipCardView: View {
         }
     }
 
-    @ViewBuilder
     private var trailingAccessory: some View {
-        if isHovered {
+        ZStack(alignment: .trailing) {
+            if index < 9 {
+                shortcutLabel
+                    .opacity(isHovered ? 0 : 1)
+                    .scaleEffect(isHovered ? 0.9 : 1)
+            }
+
             hoverActionsRow
-        } else if index < 9 {
-            shortcutLabel
+                .opacity(isHovered ? 1 : 0)
+                .scaleEffect(isHovered ? 1 : 0.92, anchor: .trailing)
+                .allowsHitTesting(isHovered)
         }
     }
 
@@ -370,6 +501,7 @@ private struct CardHoverActionButton: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 11, weight: .medium))
+                .contentTransition(.symbolEffect(.replace))
                 .foregroundStyle(isHovered ? (hoverTint ?? Color.primary) : tint)
                 .frame(width: 22, height: 22)
                 .background(
@@ -377,9 +509,11 @@ private struct CardHoverActionButton: View {
                 )
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactileMicroButtonStyle(pressedScale: 0.86))
         .onHover { hovering in
-            isHovered = hovering
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
         }
         .help(help)
     }

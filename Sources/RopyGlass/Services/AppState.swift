@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Observation
 import ServiceManagement
+import SwiftUI
 
 enum ClearHistoryAction: String, Identifiable, Equatable {
     case regular
@@ -36,18 +37,25 @@ final class AppState {
     var layoutStyle: LayoutStyle = .list
 
     // Slide-out Preview, Settings & Inline Editor
+    var isPanelPresented: Bool = false
     var isPreviewOpen: Bool = false {
         didSet {
-            onPreviewVisibilityChanged?(isPreviewOpen && !isShowingSettings)
+            guard oldValue != isPreviewOpen else { return }
+            syncPreviewPresentation()
             refreshBoundedPreview()
         }
     }
+    var isPreviewMounted: Bool = false
+    var isPreviewRevealed: Bool = false
+    private var previewTransitionTask: Task<Void, Never>?
+
     var isShowingSettings: Bool = false {
         didSet {
+            guard oldValue != isShowingSettings else { return }
             if !isShowingSettings {
                 pendingClearAction = nil
             }
-            onPreviewVisibilityChanged?(isPreviewOpen && !isShowingSettings)
+            syncPreviewPresentation()
         }
     }
     var pendingClearAction: ClearHistoryAction?
@@ -64,6 +72,14 @@ final class AppState {
             UserDefaults.standard.set(useMultiIslandLayout, forKey: "useMultiIslandLayout")
             onShellStyleChanged?(useMultiIslandLayout)
         }
+    }
+    var useClearGlassStyle: Bool = false {
+        didSet {
+            UserDefaults.standard.set(useClearGlassStyle, forKey: "useClearGlassStyle")
+        }
+    }
+    var glassBackdropStyle: NSGlassEffectView.Style {
+        useClearGlassStyle ? .clear : .regular
     }
     var isWindowPinned: Bool = false
     var isRecordingPaused: Bool = false
@@ -110,6 +126,9 @@ final class AppState {
         if defaults.object(forKey: "useMultiIslandLayout") != nil {
             self.useMultiIslandLayout = defaults.bool(forKey: "useMultiIslandLayout")
         }
+        if defaults.object(forKey: "useClearGlassStyle") != nil {
+            self.useClearGlassStyle = defaults.bool(forKey: "useClearGlassStyle")
+        }
         let savedMax = defaults.integer(forKey: "maxRegularRecords")
         if savedMax >= 20 {
             self.maxRegularRecords = savedMax
@@ -139,6 +158,46 @@ final class AppState {
             favoritesOnly = false // triggers reloadItems(resetSelection: true) via didSet
         } else {
             reloadItems(resetSelection: true)
+        }
+        let shouldShowPreview = isPreviewOpen && !isShowingSettings
+        previewTransitionTask?.cancel()
+        isPreviewMounted = shouldShowPreview
+        isPreviewRevealed = shouldShowPreview
+    }
+
+    private func syncPreviewPresentation() {
+        previewTransitionTask?.cancel()
+        let shouldShow = isPreviewOpen && !isShowingSettings
+
+        if shouldShow {
+            onPreviewVisibilityChanged?(true)
+            if !isPreviewMounted {
+                isPreviewRevealed = false
+                isPreviewMounted = true
+            }
+            previewTransitionTask = Task { @MainActor [weak self] in
+                await Task.yield()
+                guard let self, !Task.isCancelled, self.isPreviewOpen, !self.isShowingSettings else { return }
+                withAnimation(.spring(response: 0.27, dampingFraction: 0.84)) {
+                    self.isPreviewRevealed = true
+                }
+            }
+        } else if isShowingSettings {
+            isPreviewRevealed = false
+            isPreviewMounted = false
+            onPreviewVisibilityChanged?(false)
+        } else if isPreviewMounted {
+            withAnimation(.easeIn(duration: 0.13)) {
+                isPreviewRevealed = false
+            }
+            previewTransitionTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(145))
+                guard let self, !Task.isCancelled, (!self.isPreviewOpen || self.isShowingSettings) else { return }
+                self.isPreviewMounted = false
+                self.onPreviewVisibilityChanged?(false)
+            }
+        } else {
+            onPreviewVisibilityChanged?(false)
         }
     }
 

@@ -111,10 +111,42 @@ struct KeyCapBadge: View {
     }
 }
 
+/// Exterior-only double drop shadow that keeps glass interiors 100% crystal pure without muddy darkening.
+struct OuterIslandShadow<S: Shape>: View {
+    let shape: S
+    var ambientRadius: CGFloat = 11
+    var ambientY: CGFloat = 6
+    var ambientOpacity: Double = 0.22
+    var contactOpacity: Double = 0.11
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let darkBoost: Double = colorScheme == .dark ? 1.25 : 0.88
+        let pad: CGFloat = 24
+        ZStack {
+            shape
+                .fill(Color.black)
+                .shadow(color: .black.opacity(ambientOpacity * darkBoost), radius: ambientRadius, x: 0, y: ambientY)
+                .shadow(color: .black.opacity(contactOpacity * darkBoost), radius: 2.5, x: 0, y: 1)
+                .overlay {
+                    shape.blendMode(.destinationOut)
+                }
+                .padding(pad)
+                .compositingGroup()
+        }
+        .padding(-pad)
+        .allowsHitTesting(false)
+    }
+}
+
 /// Applies an independent compositor-backed Liquid Glass island surface when Multi-Island is active.
 struct IslandSurfaceModifier: ViewModifier {
     let enabled: Bool
     var cornerRadius: CGFloat = 22
+    var glassStyle: NSGlassEffectView.Style = .regular
+
+    @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
         if enabled {
@@ -123,8 +155,27 @@ struct IslandSurfaceModifier: ViewModifier {
             let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             content
                 .clipShape(shape)
+                .overlay {
+                    shape
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(colorScheme == .dark ? 0.24 : 0.62),
+                                    Color.white.opacity(colorScheme == .dark ? 0.06 : 0.18),
+                                    Color.white.opacity(colorScheme == .dark ? 0.11 : 0.30)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.65
+                        )
+                        .allowsHitTesting(false)
+                }
                 .background {
-                    WindowLiquidGlassBackdrop(style: .regular, cornerRadius: cornerRadius)
+                    ZStack {
+                        OuterIslandShadow(shape: shape)
+                        WindowLiquidGlassBackdrop(style: glassStyle, cornerRadius: cornerRadius)
+                    }
                 }
         } else {
             content
@@ -138,19 +189,143 @@ struct IslandSurfaceModifier: ViewModifier {
 struct CapsuleSurfaceModifier: ViewModifier {
     let deboxed: Bool
     var interactive: Bool = false
+    var clearStyle: Bool = false
+
+    @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
         if deboxed {
+            let baseGlass: Glass = clearStyle ? .clear : .regular
             content
-                .glassEffect(interactive ? .regular.interactive() : .regular, in: .capsule)
+                .glassEffect(interactive ? baseGlass.interactive() : baseGlass, in: .capsule)
+                .background {
+                    OuterIslandShadow(
+                        shape: Capsule(style: .continuous),
+                        ambientRadius: 9,
+                        ambientY: 4,
+                        ambientOpacity: 0.16,
+                        contactOpacity: 0.08
+                    )
+                }
         } else {
             content
-                .background(Color.primary.opacity(0.06), in: Capsule())
+                .background(Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.055), in: Capsule())
                 .overlay(
                     Capsule()
                         .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.6)
                         .allowsHitTesting(false)
                 )
+        }
+    }
+}
+
+/// Tactile micro-scale button style for Apple first-party icon and capsule controls.
+struct TactileMicroButtonStyle: ButtonStyle {
+    var pressedScale: CGFloat = 0.92
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? pressedScale : 1.0)
+            .animation(.spring(response: 0.18, dampingFraction: 0.72), value: configuration.isPressed)
+    }
+}
+
+/// Subtle translucent borderless icon button matching the first-party Liquid Glass language.
+struct GlassIconButton: View {
+    let symbol: String
+    var diameter: CGFloat = 24
+    var iconSize: CGFloat = 11.5
+    var tint: Color = .secondary
+    var hoverTint: Color? = nil
+    var isActive: Bool = false
+    var isDisabled: Bool = false
+    let help: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: iconSize, weight: .medium))
+                .contentTransition(.symbolEffect(.replace))
+                .foregroundStyle(foregroundColor)
+                .frame(width: diameter, height: diameter)
+                .background(
+                    Circle().fill(backgroundColor)
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(TactileMicroButtonStyle(pressedScale: 0.88))
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.4 : 1.0)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+        .help(help)
+    }
+
+    private var foregroundColor: Color {
+        if isActive { return .accentColor }
+        if isHovered { return hoverTint ?? .primary }
+        return tint
+    }
+
+    private var backgroundColor: Color {
+        if isActive { return Color.accentColor.opacity(0.18) }
+        if isHovered && !isDisabled { return Color.primary.opacity(0.10) }
+        return Color.primary.opacity(0.05)
+    }
+}
+
+/// Sleek translucent capsule button used in preview & settings bars instead of heavy boxed system chrome.
+struct GlassCapsuleActionButton: View {
+    let title: String
+    var symbol: String? = nil
+    var prominent: Bool = false
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4.5) {
+                if let symbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .contentTransition(.symbolEffect(.replace))
+                }
+                Text(title)
+                    .font(.system(size: 11.5, weight: prominent ? .semibold : .medium))
+            }
+            .foregroundStyle(prominent ? Color.white : Color.primary.opacity(0.9))
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5)
+            .background {
+                Capsule()
+                    .fill(
+                        prominent
+                            ? Color.accentColor.opacity(isHovered ? 0.98 : 0.88)
+                            : Color.primary.opacity(isHovered ? 0.13 : 0.08)
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                Color.white.opacity(prominent ? 0.24 : (colorScheme == .dark ? 0.12 : 0.35)),
+                                lineWidth: 0.5
+                            )
+                    )
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(TactileMicroButtonStyle(pressedScale: 0.94))
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
         }
     }
 }

@@ -110,14 +110,26 @@ enum ClipClassifier {
         sha256Hex(Data(string.utf8))
     }
 
-    /// Fast path to convert an already-normalized `#RRGGBB` string into an `NSColor` without regex.
-    static func nsColor(fromHex hex: String) -> NSColor? {
+    /// Fast path to extract 0...255 RGB channels from an already-normalized `#RRGGBB` string.
+    static func rgbComponents(fromHex hex: String) -> (r: Int, g: Int, b: Int)? {
         let digits = hex.hasPrefix("#") ? hex.dropFirst() : hex[...]
         guard digits.count == 6, let value = UInt32(digits, radix: 16) else { return nil }
-        let r = CGFloat((value >> 16) & 0xFF) / 255.0
-        let g = CGFloat((value >> 8) & 0xFF) / 255.0
-        let b = CGFloat(value & 0xFF) / 255.0
-        return NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
+        return (
+            r: Int((value >> 16) & 0xFF),
+            g: Int((value >> 8) & 0xFF),
+            b: Int(value & 0xFF)
+        )
+    }
+
+    /// Fast path to convert an already-normalized `#RRGGBB` string into an `NSColor` without regex.
+    static func nsColor(fromHex hex: String) -> NSColor? {
+        guard let rgb = rgbComponents(fromHex: hex) else { return nil }
+        return NSColor(
+            srgbRed: CGFloat(rgb.r) / 255.0,
+            green: CGFloat(rgb.g) / 255.0,
+            blue: CGFloat(rgb.b) / 255.0,
+            alpha: 1.0
+        )
     }
 
     /// Parse #RGB, #RRGGBB, or rgb(r, g, b) strings into normalized #RRGGBB.
