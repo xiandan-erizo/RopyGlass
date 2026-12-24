@@ -79,6 +79,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        appState?.monitor?.stop()
+        guard let appState else { return .terminateNow }
+        appState.afterPendingWrites { sender.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
+    }
+
     private func setupMenuBarItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
@@ -130,7 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                   let panel = self.panel,
                   panel.isKeyWindow,
                   let state = self.appState,
-                  !state.isShowingSettings else {
+                  !state.isShowingSettings, !state.isEditingText else {
                 return event
             }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)

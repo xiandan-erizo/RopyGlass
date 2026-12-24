@@ -26,6 +26,7 @@ let package = Package(
                 .linkedFramework("ServiceManagement"),
                 .linkedFramework("UniformTypeIdentifiers")
             ]
-        )
+        ),
+        .testTarget(name: "RopyGlassTests", dependencies: ["RopyGlass"], swiftSettings: [.swiftLanguageMode(.v5)])
     ]
 )

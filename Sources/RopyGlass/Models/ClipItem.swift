@@ -89,8 +89,8 @@ struct ClipItem: Identifiable, Hashable {
     var relativeTimeString: String {
         let delta = max(0, Int(Date().timeIntervalSince(lastCopiedAt)))
         if delta < 45 { return "刚刚" }
-        if delta < 3600 { return "\(delta / 60)m" }
-        if delta < 86_400 { return "\(delta / 3600)h" }
+        if delta < 3600 { return "\(delta / 60) 分钟前" }
+        if delta < 86_400 { return "\(delta / 3600) 小时前" }
         if delta < 172_800 { return "昨天" }
         return Self.shortDateFormatter.string(from: lastCopiedAt)
     }
@@ -132,24 +132,16 @@ enum ClipClassifier {
         )
     }
 
-    /// Parse #RGB, #RRGGBB, or rgb(r, g, b) strings into normalized #RRGGBB.
-    static func parseColorHex(_ raw: String) -> (hex: String, nsColor: NSColor)? {
+    /// Parse #RGB, #RRGGBB, or rgb(r, g, b) strings into normalized `#RRGGBB`.
+    static func parseColorHex(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count <= 32 else { return nil }
 
         if let match = trimmed.wholeMatch(of: #/#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})/#) {
             let digits = String(match.1)
-            let full: String
-            if digits.count == 3 {
-                full = digits.map { "\($0)\($0)" }.joined()
-            } else {
-                full = digits
-            }
-            guard let value = UInt32(full, radix: 16) else { return nil }
-            let r = CGFloat((value >> 16) & 0xFF) / 255.0
-            let g = CGFloat((value >> 8) & 0xFF) / 255.0
-            let b = CGFloat(value & 0xFF) / 255.0
-            return ("#" + full.uppercased(), NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0))
+            let full = digits.count == 3 ? digits.map { "\($0)\($0)" }.joined() : digits
+            guard UInt32(full, radix: 16) != nil else { return nil }
+            return "#" + full.uppercased()
         }
 
         if let match = trimmed.wholeMatch(of: #/rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)/#) {
@@ -157,11 +149,7 @@ enum ClipClassifier {
                   (0...255).contains(r), (0...255).contains(g), (0...255).contains(b) else {
                 return nil
             }
-            let hex = String(format: "#%02X%02X%02X", r, g, b)
-            return (
-                hex,
-                NSColor(srgbRed: CGFloat(r) / 255.0, green: CGFloat(g) / 255.0, blue: CGFloat(b) / 255.0, alpha: 1.0)
-            )
+            return String(format: "#%02X%02X%02X", r, g, b)
         }
         return nil
     }
@@ -187,10 +175,15 @@ enum ClipClassifier {
     }
 
     static func makeSnippet(_ text: String, maxChars: Int = 260) -> String {
-        let collapsed = text
+        // Bound work strictly to a small leading window so multi-MB text never gets copied just for a snippet.
+        let start = text.firstIndex(where: { !$0.isWhitespace && !$0.isNewline }) ?? text.endIndex
+        guard start < text.endIndex else { return "" }
+        let sliceEnd = text.index(start, offsetBy: maxChars + 64, limitedBy: text.endIndex) ?? text.endIndex
+        let truncated = sliceEnd < text.endIndex
+        let collapsed = String(text[start..<sliceEnd])
             .replacingOccurrences(of: "\r\n", with: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if collapsed.count <= maxChars {
+        if !truncated && collapsed.count <= maxChars {
             return collapsed
         }
         return String(collapsed.prefix(maxChars)) + "…"

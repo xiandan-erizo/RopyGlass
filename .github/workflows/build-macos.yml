@@ -29,6 +29,9 @@ jobs:
           xcodebuild -version
           swift --version
 
+      - name: Test clipboard history and interactions
+        run: bash Scripts/test.sh
+
       - name: Build RopyGlass.app and DMG
         run: |
           chmod +x Scripts/build_app.sh Scripts/build_dmg.sh

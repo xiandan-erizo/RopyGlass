@@ -21,34 +21,58 @@ struct WindowLiquidGlassBackdrop: NSViewRepresentable {
     }
 }
 
-/// Native Finder-grade sandboxed Quick Look preview (PDF, Images, Office, Audio/Video, Archives).
+/// Native Finder-grade sandboxed Quick Look preview (PDF, Office, Audio/Video, Archives).
+/// Debounces `previewItem` updates briefly so rapid hover sweeps never deadlock QuickLook's XPC helper.
 struct QuickLookPreviewRepresentable: NSViewRepresentable {
     let url: URL
+
+    final class Coordinator {
+        var pendingWork: DispatchWorkItem?
+        var currentURL: URL?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> QLPreviewView {
         let view = QLPreviewView(frame: .zero)!
         view.autostarts = true
         view.shouldCloseWithWindow = false
-        view.previewItem = url as NSURL
+        schedulePreview(url, on: view, coordinator: context.coordinator, delay: 0.08)
         return view
     }
 
     func updateNSView(_ nsView: QLPreviewView, context: Context) {
-        if (nsView.previewItem as? URL) != url {
-            nsView.previewItem = url as NSURL
-        }
+        guard context.coordinator.currentURL != url else { return }
+        schedulePreview(url, on: nsView, coordinator: context.coordinator, delay: 0.12)
     }
 
-    static func dismantleNSView(_ nsView: QLPreviewView, coordinator: ()) {
+    static func dismantleNSView(_ nsView: QLPreviewView, coordinator: Coordinator) {
+        coordinator.pendingWork?.cancel()
+        coordinator.pendingWork = nil
+        coordinator.currentURL = nil
         nsView.previewItem = nil
         nsView.close()
+    }
+
+    private func schedulePreview(_ url: URL, on view: QLPreviewView, coordinator: Coordinator, delay: TimeInterval) {
+        coordinator.pendingWork?.cancel()
+        coordinator.currentURL = url
+        let work = DispatchWorkItem { [weak view] in
+            guard let view, coordinator.currentURL == url else { return }
+            view.previewItem = url as NSURL
+        }
+        coordinator.pendingWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 }
 
 /// TextKit 2 (`NSTextView(usingTextLayoutManager: true)`) viewport-lazy text view for instant 64 KiB+ rendering.
 struct TextKit2PreviewRepresentable: NSViewRepresentable {
-    let text: String
+    let preview: TextPreview
     let isMonospaced: Bool
+
+    final class Coordinator { var renderedCount = 0 }
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSScrollView {
         let textView = NSTextView(usingTextLayoutManager: true)
@@ -66,7 +90,6 @@ struct TextKit2PreviewRepresentable: NSViewRepresentable {
             ? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
             : NSFont.systemFont(ofSize: 13, weight: .regular)
         textView.textColor = .labelColor
-        textView.string = text
 
         let scroll = NSScrollView()
         scroll.documentView = textView
@@ -86,27 +109,46 @@ struct TextKit2PreviewRepresentable: NSViewRepresentable {
         if textView.font != desiredFont {
             textView.font = desiredFont
         }
-        if textView.string != text {
-            textView.string = text
-            textView.scrollToBeginningOfDocument(nil)
+        guard let storage = textView.textStorage, context.coordinator.renderedCount < preview.chunks.count else { return }
+        storage.beginEditing()
+        for chunk in preview.chunks.dropFirst(context.coordinator.renderedCount) {
+            storage.append(NSAttributedString(string: chunk, attributes: [.font: desiredFont, .foregroundColor: NSColor.labelColor]))
         }
+        storage.endEditing()
+        context.coordinator.renderedCount = preview.chunks.count
     }
 }
 
-/// Tactile macOS shortcut keycap badge.
+/// Tactile macOS shortcut keycap badge matching refined first-party footer controls.
 struct KeyCapBadge: View {
     let label: String
     var prominent: Bool = false
 
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
         Text(label)
-            .font(.system(size: 10, weight: .medium, design: .rounded))
-            .foregroundStyle(prominent ? Color.primary : Color.secondary)
-            .padding(.horizontal, 4.5)
-            .frame(minWidth: 18, minHeight: 16)
+            .font(.system(size: 10.5, weight: .medium, design: .rounded))
+            .foregroundStyle(prominent ? Color.accentColor : Color.secondary)
+            .padding(.horizontal, 5.5)
+            .frame(minWidth: 20, minHeight: 18)
             .background(
-                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                    .fill(Color.primary.opacity(prominent ? 0.14 : 0.08))
+                shape
+                    .fill(
+                        prominent
+                            ? Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.14)
+                            : Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.055)
+                    )
+                    .overlay(
+                        shape.strokeBorder(
+                            prominent
+                                ? Color.accentColor.opacity(0.32)
+                                : Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.12),
+                            lineWidth: 0.5
+                        )
+                    )
+                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.18 : 0.05), radius: 1, y: 0.5)
             )
     }
 }
@@ -150,10 +192,13 @@ struct IslandSurfaceModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         if enabled {
-            // Host NSGlassEffectView strictly in a background sibling layer (outside GlassEffectContainer)
-            // so compositor Liquid Glass stays behind content and never elevates over scrolling views or forms.
+            // Clip the native glass and its content together. Only the outer shadow may extend past the corners.
             let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             content
+                .background {
+                    WindowLiquidGlassBackdrop(style: glassStyle, cornerRadius: cornerRadius)
+                        .allowsHitTesting(false)
+                }
                 .clipShape(shape)
                 .overlay {
                     shape
@@ -171,12 +216,7 @@ struct IslandSurfaceModifier: ViewModifier {
                         )
                         .allowsHitTesting(false)
                 }
-                .background {
-                    ZStack {
-                        OuterIslandShadow(shape: shape)
-                        WindowLiquidGlassBackdrop(style: glassStyle, cornerRadius: cornerRadius)
-                    }
-                }
+                .background { OuterIslandShadow(shape: shape) }
         } else {
             content
                 .background(Color.primary.opacity(0.02))
@@ -235,9 +275,6 @@ struct GlassIconButton: View {
     let symbol: String
     var diameter: CGFloat = 24
     var iconSize: CGFloat = 11.5
-    var tint: Color = .secondary
-    var hoverTint: Color? = nil
-    var isActive: Bool = false
     var isDisabled: Bool = false
     let help: String
     let action: () -> Void
@@ -249,10 +286,10 @@ struct GlassIconButton: View {
             Image(systemName: symbol)
                 .font(.system(size: iconSize, weight: .medium))
                 .contentTransition(.symbolEffect(.replace))
-                .foregroundStyle(foregroundColor)
+                .foregroundStyle(isHovered && !isDisabled ? Color.primary : Color.secondary)
                 .frame(width: diameter, height: diameter)
                 .background(
-                    Circle().fill(backgroundColor)
+                    Circle().fill(Color.primary.opacity(isHovered && !isDisabled ? 0.10 : 0.05))
                 )
                 .contentShape(Circle())
         }
@@ -265,18 +302,6 @@ struct GlassIconButton: View {
             }
         }
         .help(help)
-    }
-
-    private var foregroundColor: Color {
-        if isActive { return .accentColor }
-        if isHovered { return hoverTint ?? .primary }
-        return tint
-    }
-
-    private var backgroundColor: Color {
-        if isActive { return Color.accentColor.opacity(0.18) }
-        if isHovered && !isDisabled { return Color.primary.opacity(0.10) }
-        return Color.primary.opacity(0.05)
     }
 }
 
@@ -331,55 +356,145 @@ struct GlassCapsuleActionButton: View {
 }
 
 
-/// Async downsampled thumbnail cache: avoids decoding full-resolution images on the main thread during scroll.
+/// Each cache has a serial decoder: one thumbnail and one preview can run concurrently.
+private actor ImageDecoder {
+    func decode(url: URL, maxPixel: Int, external: Bool) -> NSImage? {
+        guard !Task.isCancelled else { return nil }
+        if external {
+            guard ClipFile.canInspect(url.path),
+                  (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
+        }
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel
+        ]
+        guard !Task.isCancelled, let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: CGFloat(cg.width) / 2, height: CGFloat(cg.height) / 2))
+    }
+}
+
 @MainActor
-final class ThumbnailCache {
-    static let shared = ThumbnailCache()
-    private let cache: NSCache<NSURL, NSImage> = {
-        let c = NSCache<NSURL, NSImage>()
-        c.countLimit = 200
-        return c
-    }()
+final class ImageCache {
+    static let thumbnail = ImageCache(maxPixel: 480, count: 80)
+    static let preview = ImageCache(maxPixel: 1600, count: 16)
+    private let decoder = ImageDecoder()
+    private let cache = NSCache<NSURL, NSImage>()
+    private let maxPixel: Int
+    private var generation = 0
+
+    private init(maxPixel: Int, count: Int) {
+        self.maxPixel = maxPixel
+        cache.countLimit = count
+        cache.totalCostLimit = 32 * 1024 * 1024
+    }
 
     func cached(_ url: URL) -> NSImage? { cache.object(forKey: url as NSURL) }
 
-    func load(_ url: URL, maxPixel: Int = 520) async -> NSImage? {
+    func clear() {
+        generation &+= 1
+        cache.removeAllObjects()
+    }
+
+    func load(_ url: URL, external: Bool) async -> NSImage? {
         if let hit = cache.object(forKey: url as NSURL) { return hit }
-        let image: NSImage? = await Task.detached(priority: .userInitiated) {
-            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-            let opts: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixel
-            ]
-            guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
-            return NSImage(cgImage: cg, size: NSSize(width: cg.width / 2, height: cg.height / 2))
-        }.value
-        if let image { cache.setObject(image, forKey: url as NSURL) }
+        let current = generation
+        guard let image = await decoder.decode(url: url, maxPixel: maxPixel, external: external),
+              !Task.isCancelled, current == generation else { return nil }
+        let cost = Int(image.size.width * image.size.height * 16)
+        cache.setObject(image, forKey: url as NSURL, cost: cost)
         return image
+    }
+}
+
+/// Instant native image preview without out-of-process QuickLook XPC deadlocks.
+struct NativeImagePreviewView: View {
+    let url: URL
+    let external: Bool
+    @State private var image: NSImage?
+    @State private var loadFailed = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack {
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(
+                                Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10),
+                                lineWidth: 0.5
+                            )
+                    )
+                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.10), radius: 10, y: 4)
+                    .padding(14)
+            } else if loadFailed {
+                ContentUnavailableView(
+                    "无法加载图片",
+                    systemImage: "photo.badge.exclamationmark",
+                    description: Text(url.lastPathComponent)
+                )
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+                    .opacity(0.65)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: url) {
+            loadFailed = false
+            image = ImageCache.thumbnail.cached(url)
+            let hd = await ImageCache.preview.load(url, external: external)
+            guard !Task.isCancelled else { return }
+            if let hd {
+                image = hd
+            } else if image == nil {
+                loadFailed = true
+            }
+        }
     }
 }
 
 struct AsyncThumbnailView: View {
     let url: URL
     let height: CGFloat
+    var external = false
+    var contentMode: ContentMode = .fit
+    var alignment: Alignment = .center
+    var innerCornerRadius: CGFloat = 6.5
     @State private var image: NSImage?
 
     var body: some View {
-        Group {
-            if let image {
-                Image(nsImage: image).resizable().scaledToFill()
-            } else {
-                Color.primary.opacity(0.06)
+        // Color.clear strictly accepts the container's proposed bounds so .fill images
+        // can never expand or overflow cards inside a LazyVStack / ScrollView.
+        Color.clear
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .overlay(alignment: alignment) {
+                if let image {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: contentMode)
+                } else {
+                    Color.primary.opacity(0.05)
+                }
             }
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: height)
-        .clipped()
-        .task(id: url) {
-            image = ThumbnailCache.shared.cached(url)
-            if image == nil { image = await ThumbnailCache.shared.load(url) }
-        }
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: innerCornerRadius, style: .continuous))
+            .task(id: url) {
+                image = ImageCache.thumbnail.cached(url)
+                if image == nil {
+                    let result = await ImageCache.thumbnail.load(url, external: external)
+                    guard !Task.isCancelled else { return }
+                    image = result
+                }
+            }
     }
 }

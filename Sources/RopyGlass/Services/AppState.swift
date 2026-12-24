@@ -14,13 +14,21 @@ enum ClearHistoryAction: String, Identifiable, Equatable {
 @Observable
 final class AppState {
     let database: ClipDatabase
+    private let defaults: UserDefaults
     var monitor: ClipboardMonitor?
+    private let writer = DispatchQueue(label: "com.ropy.glass.history", qos: .userInitiated)
+    private var pendingChanges = 0
+    private var panelActive = false
+    private var pendingConfirm: (plainOnly: Bool, index: Int?, changeCount: Int)?
+    private(set) var isUpdatingList = false
+    var errorMessage: String?
 
     // Query & View State
     var items: [ClipItem] = []
     var selectedID: Int64?
+    var keyboardScrollTrigger: Int = 0
     var searchQuery: String = "" {
-        didSet { guard oldValue != searchQuery else { return }; reloadItems(resetSelection: true) }
+        didSet { guard oldValue != searchQuery else { return }; reloadItems(resetSelection: true, debounceMs: 80) }
     }
     var activeFilter: ClipFilter = .all {
         didSet { guard oldValue != activeFilter else { return }; reloadItems(resetSelection: true) }
@@ -41,41 +49,61 @@ final class AppState {
     var isPreviewOpen: Bool = false {
         didSet {
             guard oldValue != isPreviewOpen else { return }
+            if !isPreviewOpen {
+                releaseHoverPreview()
+                hoverID = nil
+                pointerOverPreview = false
+                resetSelectionState(keepPreview: isPreviewMounted && !isShowingSettings)
+            }
             syncPreviewPresentation()
-            refreshBoundedPreview()
+            if isPreviewOpen { refreshBoundedPreview() }
         }
     }
     var isPreviewMounted: Bool = false
     var isPreviewRevealed: Bool = false
+    var previewOnLeadingSide: Bool = false
     private var previewTransitionTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var reloadTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var previewTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var pasteTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var hoverTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var hoverDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var hoverID: Int64?
+    @ObservationIgnored private var hoverOwnsPreview = false
+    @ObservationIgnored private var pointerOverPreview = false
+    @ObservationIgnored private var editTask: Task<Void, Never>?
 
     var isShowingSettings: Bool = false {
         didSet {
             guard oldValue != isShowingSettings else { return }
             if !isShowingSettings {
                 pendingClearAction = nil
+            } else {
+                hoverTask?.cancel()
+                pasteTask?.cancel()
+                isPreviewOpen = false
+                pendingConfirm = nil
             }
             syncPreviewPresentation()
         }
     }
     var pendingClearAction: ClearHistoryAction?
     var suppressAutoHide: Bool = false
-    var previewByteLimit: Int = BoundedPreviewLoader.chunkBudgetBytes
     var selectedSubFilePath: String?
     var currentPreview: BoundedPreviewResult = .unavailable(reason: "未选择记录")
     var isEditingText: Bool = false
     var editingDraft: String = ""
 
     // Preferences
-    var useMultiIslandLayout: Bool = true {
+    var useMultiIslandLayout: Bool {
         didSet {
-            UserDefaults.standard.set(useMultiIslandLayout, forKey: "useMultiIslandLayout")
+            defaults.set(useMultiIslandLayout, forKey: "useMultiIslandLayout")
             onShellStyleChanged?(useMultiIslandLayout)
         }
     }
-    var useClearGlassStyle: Bool = false {
+    var useClearGlassStyle: Bool {
         didSet {
-            UserDefaults.standard.set(useClearGlassStyle, forKey: "useClearGlassStyle")
+            defaults.set(useClearGlassStyle, forKey: "useClearGlassStyle")
         }
     }
     var glassBackdropStyle: NSGlassEffectView.Style {
@@ -83,11 +111,12 @@ final class AppState {
     }
     var isWindowPinned: Bool = false
     var isRecordingPaused: Bool = false
-    var maxRegularRecords: Int = 300 {
+    var maxRegularRecords: Int {
         didSet {
-            UserDefaults.standard.set(maxRegularRecords, forKey: "maxRegularRecords")
-            database.trimOverflow(maxRegularRecords: maxRegularRecords)
-            reloadItems(resetSelection: false)
+            guard oldValue != maxRegularRecords else { return }
+            defaults.set(maxRegularRecords, forKey: "maxRegularRecords")
+            let cap = maxRegularRecords
+            enqueueWrite({ try $0.trimOverflow(maxRegularRecords: cap) }, changingList: true)
         }
     }
     var hotKey: HotKeyCombo = .load() {
@@ -97,19 +126,19 @@ final class AppState {
         }
     }
     /// 0 = 屏幕居中, 1 = 鼠标所在位置, 2 = 上次位置
-    var panelPositionMode: Int = UserDefaults.standard.integer(forKey: "panelPositionMode") {
-        didSet { UserDefaults.standard.set(panelPositionMode, forKey: "panelPositionMode") }
+    var panelPositionMode: Int {
+        didSet { defaults.set(panelPositionMode, forKey: "panelPositionMode") }
     }
-    var showMenuBarIcon: Bool = UserDefaults.standard.object(forKey: "showMenuBarIcon") as? Bool ?? true {
+    var showMenuBarIcon: Bool {
         didSet {
-            UserDefaults.standard.set(showMenuBarIcon, forKey: "showMenuBarIcon")
+            defaults.set(showMenuBarIcon, forKey: "showMenuBarIcon")
             onMenuBarVisibilityChanged?(showMenuBarIcon)
         }
     }
     var onMenuBarVisibilityChanged: ((Bool) -> Void)?
-    var ignoredBundleIDs: Set<String> = [] {
+    var ignoredBundleIDs: Set<String> {
         didSet {
-            UserDefaults.standard.set(Array(ignoredBundleIDs), forKey: "ignoredBundleIDs")
+            defaults.set(Array(ignoredBundleIDs), forKey: "ignoredBundleIDs")
         }
     }
 
@@ -120,49 +149,155 @@ final class AppState {
     var onHotKeyChanged: ((HotKeyCombo) -> Void)?
     var onShellStyleChanged: ((Bool) -> Void)?
 
-    init(database: ClipDatabase) {
+    init(database: ClipDatabase, defaults: UserDefaults = .standard) {
         self.database = database
-        let defaults = UserDefaults.standard
-        if defaults.object(forKey: "useMultiIslandLayout") != nil {
-            self.useMultiIslandLayout = defaults.bool(forKey: "useMultiIslandLayout")
-        }
-        if defaults.object(forKey: "useClearGlassStyle") != nil {
-            self.useClearGlassStyle = defaults.bool(forKey: "useClearGlassStyle")
-        }
+        self.defaults = defaults
+        useMultiIslandLayout = defaults.object(forKey: "useMultiIslandLayout") as? Bool ?? true
+        useClearGlassStyle = defaults.bool(forKey: "useClearGlassStyle")
+        showMenuBarIcon = defaults.object(forKey: "showMenuBarIcon") as? Bool ?? true
+        panelPositionMode = defaults.integer(forKey: "panelPositionMode")
+        ignoredBundleIDs = Set(defaults.stringArray(forKey: "ignoredBundleIDs") ?? [])
         let savedMax = defaults.integer(forKey: "maxRegularRecords")
-        if savedMax >= 20 {
-            self.maxRegularRecords = savedMax
-        }
-        if let savedIgnored = defaults.stringArray(forKey: "ignoredBundleIDs") {
-            self.ignoredBundleIDs = Set(savedIgnored)
-        }
-        reloadItems(resetSelection: true)
+        maxRegularRecords = (20...2000).contains(savedMax) ? savedMax : 300
     }
 
     var selectedItem: ClipItem? {
-        guard let selectedID else { return items.first }
-        return items.first(where: { $0.id == selectedID }) ?? items.first
+        guard let selectedID else { return nil }
+        return items.first(where: { $0.id == selectedID })
     }
 
-    @discardableResult
-    func ingestCapture(_ payload: NewClipPayload) -> (id: Int64, inserted: Bool)? {
-        guard let result = try? database.upsert(payload, maxRegularRecords: maxRegularRecords) else {
-            return nil
+    /// Submit synchronously in event order, including the expensive part of a capture.
+    /// A clear is a barrier between the copies before and after the user's confirmation.
+    func enqueueWrite<T>(_ work: @escaping @Sendable (ClipDatabase) throws -> T, changingList: Bool = false,
+                         then: @escaping @MainActor (T) -> Void = { _ in }) {
+        if changingList {
+            pendingChanges += 1
+            isUpdatingList = true
+            pendingConfirm = nil
+            pasteTask?.cancel()
+            reloadTask?.cancel()
+            hoverTask?.cancel()
+            editTask?.cancel()
         }
-        reloadItems(resetSelection: false)
-        return result
+        let db = database
+        writer.async { [weak self] in
+            let result = Result { try work(db) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if changingList { self.pendingChanges -= 1 }
+                switch result {
+                case .success(let value): then(value)
+                case .failure(let error): self.errorMessage = error.localizedDescription
+                }
+                if self.panelActive, self.pendingChanges == 0 { self.reloadItems(resetSelection: false) }
+            }
+        }
+    }
+
+    func afterPendingWrites(_ completion: @escaping @MainActor () -> Void) {
+        writer.async { DispatchQueue.main.async { completion() } }
+    }
+
+    func clearHistory(_ action: ClearHistoryAction) {
+        pendingClearAction = nil
+        monitor?.skipCurrentContents()
+        resetSelectionState()
+        items = []
+        selectedID = nil
+        ImageCache.preview.clear()
+        ImageCache.thumbnail.clear()
+        enqueueWrite({ try $0.clearHistory(action) }, changingList: true)
     }
 
     func prepareForDisplay() {
+        panelActive = true
         if favoritesOnly {
             favoritesOnly = false // triggers reloadItems(resetSelection: true) via didSet
         } else {
             reloadItems(resetSelection: true)
         }
-        let shouldShowPreview = isPreviewOpen && !isShowingSettings
+        // Always start fresh without auto-opening preview for the default first clip.
         previewTransitionTask?.cancel()
-        isPreviewMounted = shouldShowPreview
-        isPreviewRevealed = shouldShowPreview
+        isPreviewMounted = false
+        isPreviewRevealed = false
+        isPreviewOpen = false
+    }
+
+    func willHidePanel() {
+        panelActive = false
+        reloadTask?.cancel()
+        pasteTask?.cancel()
+        releaseHoverPreview()
+        previewTask?.cancel()
+        editTask?.cancel()
+        pendingConfirm = nil
+    }
+
+    func resetPreviewOnHide() {
+        resetSelectionState()
+        previewTransitionTask?.cancel()
+        isPreviewMounted = false
+        isPreviewRevealed = false
+        isPreviewOpen = false
+        ImageCache.preview.clear()
+    }
+
+    private func resetSelectionState(keepPreview: Bool = false) {
+        hoverTask?.cancel()
+        previewTask?.cancel()
+        editTask?.cancel()
+        if !keepPreview { currentPreview = .unavailable(reason: "未选择记录") }
+        selectedSubFilePath = nil
+        isEditingText = false
+        editingDraft = ""
+    }
+
+    func handleHoverPreview(for item: ClipItem, index: Int, hovering: Bool) {
+        if !hovering {
+            guard hoverID == item.id else { return }
+            hoverID = nil
+            hoverTask?.cancel()
+            scheduleHoverDismissal()
+            return
+        }
+        hoverTask?.cancel()
+        guard panelActive, !isUpdatingList, !isShowingSettings, !isEditingText, index != 0 || isPreviewOpen else { return }
+        hoverDismissTask?.cancel()
+        hoverID = item.id
+        hoverTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(45))
+            guard let self, !Task.isCancelled, self.panelActive, !self.isEditingText,
+                  self.hoverID == item.id, self.items.indices.contains(index), self.items[index].id == item.id else { return }
+            self.select(item)
+            if !self.isPreviewOpen {
+                self.hoverOwnsPreview = true
+                self.isPreviewOpen = true
+            }
+        }
+    }
+
+    func handlePreviewHover(_ hovering: Bool) {
+        pointerOverPreview = hovering
+        if hovering { hoverDismissTask?.cancel() }
+        else { scheduleHoverDismissal() }
+    }
+
+    private func releaseHoverPreview() {
+        hoverTask?.cancel()
+        hoverDismissTask?.cancel()
+        hoverOwnsPreview = false
+    }
+
+    private func scheduleHoverDismissal() {
+        guard hoverOwnsPreview, hoverID == nil, !pointerOverPreview else { return }
+        hoverDismissTask?.cancel()
+        hoverDismissTask = Task { [weak self] in
+            // Allow crossing the transparent gap between the list and either preview edge.
+            try? await Task.sleep(for: .milliseconds(160))
+            guard let self, !Task.isCancelled, self.hoverOwnsPreview, self.hoverID == nil,
+                  !self.pointerOverPreview, !self.isEditingText else { return }
+            self.isPreviewOpen = false
+        }
     }
 
     private func syncPreviewPresentation() {
@@ -194,6 +329,7 @@ final class AppState {
                 try? await Task.sleep(for: .milliseconds(145))
                 guard let self, !Task.isCancelled, (!self.isPreviewOpen || self.isShowingSettings) else { return }
                 self.isPreviewMounted = false
+                self.currentPreview = .unavailable(reason: "未选择记录")
                 self.onPreviewVisibilityChanged?(false)
             }
         } else {
@@ -201,12 +337,16 @@ final class AppState {
         }
     }
 
-    func attachOCRResult(clipID: Int64, text: String) {
-        database.updateOCRText(clipID: clipID, ocrText: text)
-        reloadItems(resetSelection: false)
-    }
-
-    func reloadItems(resetSelection: Bool, refreshPreview: Bool = true) {
+    private func reloadItems(resetSelection: Bool, debounceMs: Int = 0) {
+        reloadTask?.cancel()
+        if resetSelection {
+            isUpdatingList = true
+            pendingConfirm = nil
+            pasteTask?.cancel()
+            resetSelectionState()
+            selectedID = nil
+        }
+        guard panelActive, pendingChanges == 0 else { return }
         let criteria = SearchCriteria(
             query: searchQuery,
             filter: activeFilter,
@@ -215,121 +355,174 @@ final class AppState {
             wholeWord: wholeWord,
             limit: maxRegularRecords + 100
         )
-        items = database.fetchClips(criteria)
-        if resetSelection || selectedID == nil || !items.contains(where: { $0.id == selectedID }) {
-            selectedID = items.first?.id
-        }
-        previewByteLimit = BoundedPreviewLoader.chunkBudgetBytes
-        selectedSubFilePath = nil
-        isEditingText = false
-        if refreshPreview {
-            refreshBoundedPreview()
+        let db = database
+
+        reloadTask = Task { [weak self] in
+            let fetched: [ClipItem]
+            do {
+                if debounceMs > 0 { try await Task.sleep(for: .milliseconds(debounceMs)) }
+                fetched = try await Self.search(db, criteria: criteria)
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.pendingConfirm = nil
+                self.isUpdatingList = false
+                self.items = []
+                self.selectedID = nil
+                self.resetSelectionState()
+                self.errorMessage = error.localizedDescription
+                return
+            }
+            guard let self, !Task.isCancelled, self.panelActive else { return }
+            let previous = self.selectedItem
+            self.items = fetched
+            if self.selectedItem == nil {
+                self.selectedID = fetched.first?.id
+            }
+            self.isUpdatingList = false
+            if self.selectedID != previous?.id || self.selectedItem?.contentHash != previous?.contentHash {
+                self.resetSelectionState()
+                self.refreshBoundedPreview()
+            }
+            if let request = self.pendingConfirm {
+                self.pendingConfirm = nil
+                if self.pasteboard.changeCount == request.changeCount {
+                    self.confirmSelection(asPlainTextOnly: request.plainOnly, indexOverride: request.index)
+                }
+            }
         }
     }
 
+    @concurrent private static func search(_ db: ClipDatabase, criteria: SearchCriteria) async throws -> [ClipItem] {
+        try db.fetchClips(criteria)
+    }
+
     func select(_ item: ClipItem) {
-        guard selectedID != item.id else { return }
+        guard !isUpdatingList, selectedID != item.id else { return }
+        resetSelectionState()
         selectedID = item.id
-        previewByteLimit = BoundedPreviewLoader.chunkBudgetBytes
-        selectedSubFilePath = nil
-        isEditingText = false
         refreshBoundedPreview()
     }
 
     func moveSelection(delta: Int) {
-        guard !items.isEmpty else { return }
+        guard !isUpdatingList, !isEditingText, !items.isEmpty else { return }
+        releaseHoverPreview()
         let currentIdx = items.firstIndex(where: { $0.id == selectedID }) ?? 0
         let nextIdx = max(0, min(items.count - 1, currentIdx + delta))
         select(items[nextIdx])
+        keyboardScrollTrigger &+= 1
+        if nextIdx > 0 && !isPreviewOpen {
+            isPreviewOpen = true
+        }
     }
 
     func loadMorePreviewChunk() {
-        previewByteLimit += BoundedPreviewLoader.chunkBudgetBytes
-        refreshBoundedPreview()
+        guard case .boundedText(let text) = currentPreview, text.hasMore else { return }
+        refreshBoundedPreview(continuing: text)
     }
 
-    func refreshBoundedPreview() {
+    func refreshBoundedPreview(continuing previous: TextPreview? = nil) {
+        previewTask?.cancel()
         guard isPreviewOpen else { return }
         guard let item = selectedItem else {
             currentPreview = .unavailable(reason: "未选择记录")
             return
         }
-        switch item.kind {
-        case .image:
-            if let sidecar = item.sidecarFilename {
-                let url = database.sidecarURL(for: sidecar)
-                currentPreview = .quickLookFile(url: url, fileSize: item.byteSize, modifiedAt: item.lastCopiedAt)
-            } else {
-                currentPreview = .unavailable(reason: "图片缓存文件不存在")
+        if previous == nil { currentPreview = .loading }
+        let chosenPath = selectedSubFilePath
+        let db = database
+        previewTask = Task { [weak self] in
+            do {
+                let result = try await BoundedPreviewLoader.load(database: db, item: item, selectedPath: chosenPath, previous: previous)
+                guard let self, !Task.isCancelled, self.selectedID == item.id else { return }
+                self.currentPreview = result
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.currentPreview = .unavailable(reason: error.localizedDescription)
             }
-        case .file:
-            let paths = item.filePaths
-            let limit = previewByteLimit
-            let chosenPath = selectedSubFilePath
-            Task.detached(priority: .userInitiated) {
-                let result = BoundedPreviewLoader.loadFileClip(paths: paths, selectedPath: chosenPath, upToBytes: limit)
-                await MainActor.run { [weak self] in
-                    guard let self, self.selectedItem?.id == item.id else { return }
-                    self.currentPreview = result
-                }
-            }
-        case .text, .richText, .code, .color:
-            currentPreview = BoundedPreviewLoader.loadDatabaseText(
-                database: database,
-                item: item,
-                upToBytes: previewByteLimit
-            )
         }
     }
 
-    func confirmSelection(asPlainTextOnly: Bool = false, indexOverride: Int? = nil) {
-        let target: ClipItem?
-        if let idx = indexOverride, items.indices.contains(idx) {
-            target = items[idx]
-        } else {
-            target = selectedItem
+    private var pasteboard: NSPasteboard { monitor?.pasteboard ?? .general }
+
+    func confirmSelection(asPlainTextOnly: Bool = false, indexOverride: Int? = nil, clickedID: Int64? = nil) {
+        guard panelActive, !isShowingSettings, !isEditingText, pendingChanges == 0 else { return }
+        let count = pasteboard.changeCount
+        if isUpdatingList {
+            if clickedID == nil { pendingConfirm = (asPlainTextOnly, indexOverride, count) }
+            return
         }
-
+        let target: ClipItem?
+        if let id = clickedID { target = items.first { $0.id == id } }
+        else if let idx = indexOverride { target = items.indices.contains(idx) ? items[idx] : nil }
+        else { target = selectedItem }
         guard let item = target else { return }
-        PasteService.writeToPasteboard(
-            item: item,
-            database: database,
-            asPlainTextOnly: asPlainTextOnly,
-            monitor: monitor
-        )
-
-        if !isWindowPinned {
-            onRequestClosePanel?()
+        pasteTask?.cancel()
+        let db = database
+        pasteTask = Task { [weak self] in
+            do {
+                let prepared = try await PasteService.prepare(item: item, database: db, plainOnly: asPlainTextOnly)
+                guard let self, !Task.isCancelled, self.panelActive, self.pasteboard.changeCount == count else { return }
+                try PasteService.publish(prepared, monitor: self.monitor)
+                if !self.isWindowPinned { self.onRequestClosePanel?() }
+            } catch {
+                if !Task.isCancelled { self?.errorMessage = error.localizedDescription }
+            }
         }
     }
 
     func togglePin(_ item: ClipItem) {
-        database.setPinned(clipID: item.id, pinned: !item.isPinned)
-        reloadItems(resetSelection: false)
+        guard !isUpdatingList else { return }
+        enqueueWrite({ try $0.setPinned(clipID: item.id, pinned: !item.isPinned) }, changingList: true)
     }
 
     func toggleFavorite(_ item: ClipItem) {
-        database.setFavorite(clipID: item.id, favorite: !item.isFavorite)
-        reloadItems(resetSelection: false)
+        guard !isUpdatingList else { return }
+        enqueueWrite({ try $0.setFavorite(clipID: item.id, favorite: !item.isFavorite) }, changingList: true)
     }
 
     func deleteSelectedOrItem(_ item: ClipItem? = nil) {
-        guard let target = item ?? selectedItem else { return }
-        let idx = items.firstIndex(where: { $0.id == target.id }) ?? 0
-        database.deleteClip(clipID: target.id)
-        reloadItems(resetSelection: false, refreshPreview: false)
-        if !items.isEmpty {
-            let clamped = min(idx, items.count - 1)
-            selectedID = items[clamped].id
+        guard !isUpdatingList, !isEditingText, let target = item ?? selectedItem,
+              let idx = items.firstIndex(where: { $0.id == target.id }) else { return }
+        let next = items.indices.contains(idx + 1) ? items[idx + 1].id : (idx > 0 ? items[idx - 1].id : nil)
+        enqueueWrite({ try $0.deleteClip(clipID: target.id) }, changingList: true, then: { [weak self] _ in
+            guard let self, self.selectedID == target.id else { return }
+            self.resetSelectionState()
+            self.selectedID = next
+            self.refreshBoundedPreview()
+        })
+    }
+
+    func beginInlineEdit(_ item: ClipItem) {
+        guard !isUpdatingList, item.id == selectedID, item.byteSize <= ClipDatabase.inlineTextThresholdBytes else { return }
+        releaseHoverPreview()
+        editTask?.cancel()
+        let db = database
+        editTask = Task { [weak self] in
+            do {
+                let text = try await Self.readDraft(db, id: item.id)
+                guard let self, !Task.isCancelled, self.selectedID == item.id, self.isPreviewOpen else { return }
+                self.editingDraft = text
+                self.isEditingText = true
+            } catch {
+                if !Task.isCancelled { self?.errorMessage = error.localizedDescription }
+            }
         }
-        refreshBoundedPreview()
+    }
+
+    @concurrent private static func readDraft(_ db: ClipDatabase, id: Int64) async throws -> String {
+        try db.fetchFullPlainText(clipID: id)
     }
 
     func saveInlineEdit() {
-        guard let item = selectedItem, isEditingText else { return }
-        database.updateEditedText(clipID: item.id, newText: editingDraft)
-        isEditingText = false
-        reloadItems(resetSelection: false)
+        guard !isUpdatingList, let item = selectedItem, isEditingText else { return }
+        let text = editingDraft
+        enqueueWrite({ try $0.updateEditedText(clipID: item.id, newText: text) }, changingList: true, then: { [weak self] id in
+            guard let self, self.selectedID == item.id else { return }
+            self.isEditingText = false
+            self.editingDraft = ""
+            self.selectedID = id
+            self.refreshBoundedPreview()
+        })
     }
 
     var launchAtLoginEnabled: Bool {

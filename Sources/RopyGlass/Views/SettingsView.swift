@@ -262,13 +262,7 @@ struct SettingsView: View {
                     .controlSize(.large)
 
                     Button(role: .destructive) {
-                        if action == .all {
-                            appState.database.clearAllHistory()
-                        } else {
-                            appState.database.clearRegularHistory()
-                        }
-                        appState.reloadItems(resetSelection: true)
-                        appState.pendingClearAction = nil
+                        appState.clearHistory(action)
                     } label: {
                         Text("清除")
                             .frame(maxWidth: .infinity)

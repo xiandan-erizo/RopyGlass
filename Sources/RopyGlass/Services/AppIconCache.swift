@@ -21,39 +21,22 @@ final class AppIconCache {
             missingBundleIDs.insert(bundleID)
             return nil
         }
-        let icon = NSWorkspace.shared.icon(forFile: appURL.path)
-        icon.size = NSSize(width: 22, height: 22)
+        let icon = ClipFile.metadataOnly(appURL.path) ? NSWorkspace.shared.icon(for: .applicationBundle)
+            : NSWorkspace.shared.icon(forFile: appURL.path)
+        icon.size = NSSize(width: 32, height: 32)
         cache[bundleID] = icon
         return icon
     }
 
-    /// Cached native macOS Finder icon for a file path (falls back to extension type icon if moved).
     func fileIcon(forPath path: String) -> NSImage {
-        let url = URL(fileURLWithPath: path)
-        var isDir: ObjCBool = false
-        let exists = FileManager.default.fileExists(atPath: path, isDirectory: &isDir)
-        let ext = url.pathExtension.lowercased()
-
-        // Cache key: folders or bundle-like dirs by path (custom icons), regular files by extension (unless .app).
-        let key: String
-        if exists && (isDir.boolValue || ext == "app") {
-            key = "path:\(path)"
-        } else if !ext.isEmpty {
-            key = "ext:\(ext)"
-        } else if exists {
-            key = "path:\(path)"
-        } else {
-            key = "generic:file"
-        }
-
+        let ext = (path as NSString).pathExtension.lowercased()
+        let key = ext.isEmpty ? "generic:file" : "ext:\(ext)"
         if let hit = fileIconCache[key] {
             return hit
         }
 
         let icon: NSImage
-        if exists {
-            icon = NSWorkspace.shared.icon(forFile: path)
-        } else if !ext.isEmpty, let utType = UTType(filenameExtension: ext) {
+        if !ext.isEmpty, let utType = UTType(filenameExtension: ext) {
             icon = NSWorkspace.shared.icon(for: utType)
         } else {
             icon = NSWorkspace.shared.icon(for: .data)

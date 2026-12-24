@@ -40,31 +40,51 @@ struct MainPanelView: View {
                     )
                     .transition(.opacity.combined(with: .scale(scale: 0.985)))
                 } else {
+                    let listFixedWidth = deboxed ? FloatingGlassPanel.historyIslandWidth : FloatingGlassPanel.baseWidth
+                    let leadingPreview = appState.previewOnLeadingSide
                     HStack(alignment: .center, spacing: deboxed ? FloatingGlassPanel.islandGap : 0) {
-                        leftIslandColumn
-                            .frame(
-                                width: appState.isPreviewMounted ? FloatingGlassPanel.historyIslandWidth : nil
-                            )
-                            .frame(
-                                maxWidth: appState.isPreviewMounted ? FloatingGlassPanel.historyIslandWidth : .infinity
-                            )
-
-                        if appState.isPreviewMounted {
+                        if appState.isPreviewMounted && leadingPreview {
+                            previewIslandSlot(leading: true)
                             if !deboxed {
                                 Divider().opacity(0.28)
                             }
-                            PreviewSlideoutView(appState: appState)
-                                .scaleEffect(appState.isPreviewRevealed ? 1.0 : 0.945, anchor: .leading)
-                                .offset(x: appState.isPreviewRevealed ? 0 : -12)
-                                .opacity(appState.isPreviewRevealed ? 1.0 : 0.0)
+                        }
+
+                        leftIslandColumn
+                            .frame(
+                                width: appState.isPreviewMounted ? listFixedWidth : nil
+                            )
+                            .frame(
+                                maxWidth: appState.isPreviewMounted ? listFixedWidth : .infinity
+                            )
+
+                        if appState.isPreviewMounted && !leadingPreview {
+                            if !deboxed {
+                                Divider().opacity(0.28)
+                            }
+                            previewIslandSlot(leading: false)
                         }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: leadingPreview ? .trailing : .leading)
                     .transition(.opacity.combined(with: .scale(scale: 0.985)))
                 }
             }
             .animation(.spring(response: 0.24, dampingFraction: 0.86), value: appState.isShowingSettings)
             .padding(deboxed ? FloatingGlassPanel.shadowMargin : 0)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: deboxed ? 0 : FloatingGlassPanel.islandCornerRadius, style: .continuous))
+        .overlay(alignment: .bottom) {
+            if let message = appState.errorMessage {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                    Text(message).font(.callout).lineLimit(3)
+                    Button { appState.errorMessage = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).help("关闭提示")
+                }
+                .padding(10)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                .padding(26)
+            }
         }
         .scaleEffect(appState.isPanelPresented ? 1.0 : 0.968, anchor: .top)
         .offset(y: appState.isPanelPresented ? 0 : -6)
@@ -134,6 +154,17 @@ struct MainPanelView: View {
         }
     }
 
+    /// Animated slide-out preview slot that smoothly emerges from whichever edge of the history panel has room.
+    private func previewIslandSlot(leading: Bool) -> some View {
+        PreviewSlideoutView(appState: appState)
+            .contentShape(Rectangle())
+            .onHover { appState.handlePreviewHover($0) }
+            .onDisappear { appState.handlePreviewHover(false) }
+            .scaleEffect(appState.isPreviewRevealed ? 1.0 : 0.945, anchor: leading ? .trailing : .leading)
+            .offset(x: appState.isPreviewRevealed ? 0 : (leading ? 12 : -12))
+            .opacity(appState.isPreviewRevealed ? 1.0 : 0.0)
+    }
+
     /// Two-island Spotlight-inspired layout in Multi-Island mode:
     /// (1) Floating Search Capsule + Unified 3-Action Glass Pill
     /// (2) Cohesive Main Glass Island (quiet filter strip + content-first list + minimal footer)
@@ -142,30 +173,32 @@ struct MainPanelView: View {
             topSearchAndOrbsRow
                 .padding(.horizontal, deboxed ? 0 : 12)
                 .padding(.top, deboxed ? 0 : 12)
-                .padding(.bottom, deboxed ? 0 : 8)
+                .padding(.bottom, deboxed ? 0 : 2)
 
             mainContentIsland
         }
     }
 
     private var topSearchAndOrbsRow: some View {
-        let controlHeight: CGFloat = deboxed ? 38 : 34
-        let iconSize: CGFloat = deboxed ? 28 : 26
+        let controlHeight: CGFloat = deboxed ? 40 : 36
+        let iconSize: CGFloat = deboxed ? 30 : 28
 
-        return HStack(spacing: 8) {
+        return HStack(spacing: 9) {
             // Standalone Floating Liquid Glass Search Capsule Island
-            HStack(spacing: 7) {
+            HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(isSearchFocused ? Color.primary.opacity(0.75) : Color.secondary)
                     .animation(.easeOut(duration: 0.16), value: isSearchFocused)
 
                 TextField("搜索剪贴板…", text: $appState.searchQuery)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 13))
+                    .font(.system(size: 13.5))
                     .focused($isSearchFocused)
                     .onSubmit {
                         isSearchFocused = false
+                        let flags = NSEvent.modifierFlags
+                        appState.confirmSelection(asPlainTextOnly: flags.contains(.shift) || flags.contains(.option))
                     }
 
                 if !appState.searchQuery.isEmpty {
@@ -175,29 +208,22 @@ struct MainPanelView: View {
                         }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 12))
+                            .font(.system(size: 12.5))
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(TactileMicroButtonStyle(pressedScale: 0.86))
                     .transition(.opacity.combined(with: .scale(scale: 0.82)))
                 }
 
-                if showSearchControls {
-                    HStack(spacing: 2) {
-                        searchOptionToggle(label: "Aa", isOn: $appState.caseSensitive, help: "区分大小写")
-                        searchOptionToggle(label: "ab", isOn: $appState.wholeWord, help: "全词匹配")
-                    }
-                    .transition(.opacity.combined(with: .scale(scale: 0.86, anchor: .trailing)))
-                } else if !isSearchFocused {
-                    KeyCapBadge(label: "/")
-                        .opacity(0.65)
-                        .transition(.opacity)
+                HStack(spacing: 3) {
+                    searchOptionToggle(label: "Aa", isOn: $appState.caseSensitive, help: "区分大小写")
+                    searchOptionToggle(label: "ab", isOn: $appState.wholeWord, help: "全词匹配")
                 }
+                .opacity(showSearchControls ? 1.0 : 0.65)
             }
-            .animation(.spring(response: 0.24, dampingFraction: 0.84), value: showSearchControls)
             .animation(.spring(response: 0.22, dampingFraction: 0.84), value: appState.searchQuery.isEmpty)
-            .animation(.easeOut(duration: 0.16), value: isSearchFocused)
-            .padding(.horizontal, 12)
+            .animation(.easeOut(duration: 0.16), value: showSearchControls)
+            .padding(.horizontal, 14)
             .frame(height: controlHeight)
             .modifier(
                 CapsuleSurfaceModifier(
@@ -211,7 +237,7 @@ struct MainPanelView: View {
             }
 
             // Unified 3-action Liquid Glass capsule group
-            HStack(spacing: 2) {
+            HStack(spacing: 3) {
                 ToolbarCapsuleIconButton(
                     symbol: appState.isWindowPinned ? "pin.fill" : "pin",
                     isActive: appState.isWindowPinned,
@@ -245,7 +271,7 @@ struct MainPanelView: View {
                     }
                 }
             }
-            .padding(.horizontal, 5)
+            .padding(.horizontal, 6)
             .frame(height: controlHeight)
             .modifier(
                 CapsuleSurfaceModifier(
@@ -260,7 +286,9 @@ struct MainPanelView: View {
     private var mainContentIsland: some View {
         VStack(spacing: 0) {
             filterStrip
+            insetHairlineDivider
             historyListBody
+            insetHairlineDivider
             bottomActionBar
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -273,8 +301,15 @@ struct MainPanelView: View {
         )
     }
 
+    private var insetHairlineDivider: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.075))
+            .frame(height: 0.5)
+            .padding(.horizontal, 14)
+    }
+
     private var filterStrip: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 4) {
             ForEach(ClipFilter.allCases) { filter in
                 let active = appState.activeFilter == filter
                 Button {
@@ -283,15 +318,15 @@ struct MainPanelView: View {
                     }
                 } label: {
                     Text(filter.title)
-                        .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                        .font(.system(size: 12.5, weight: active ? .semibold : .medium))
                         .foregroundStyle(active ? Color.primary : Color.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4.5)
+                        .padding(.horizontal, 11.5)
+                        .padding(.vertical, 5)
                         .contentShape(Capsule())
                         .background {
                             if active {
                                 Capsule()
-                                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.095))
+                                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09))
                                     .overlay(
                                         Capsule()
                                             .strokeBorder(
@@ -313,18 +348,18 @@ struct MainPanelView: View {
                     appState.favoritesOnly.toggle()
                 }
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 4.5) {
                     Image(systemName: appState.favoritesOnly ? "star.fill" : "star")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11.5))
                         .contentTransition(.symbolEffect(.replace))
                         .symbolEffect(.bounce, value: appState.favoritesOnly)
                         .foregroundStyle(appState.favoritesOnly ? .yellow : .secondary)
                     Text("收藏")
-                        .font(.system(size: 11.5, weight: appState.favoritesOnly ? .semibold : .medium))
+                        .font(.system(size: 12.5, weight: appState.favoritesOnly ? .semibold : .medium))
                         .foregroundStyle(appState.favoritesOnly ? Color.primary : Color.secondary)
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4.5)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
                 .contentShape(Capsule())
                 .background {
                     if appState.favoritesOnly {
@@ -338,15 +373,16 @@ struct MainPanelView: View {
             }
             .buttonStyle(TactileMicroButtonStyle(pressedScale: 0.94))
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 9)
-        .padding(.bottom, 5)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 
     private var historyListBody: some View {
         let selectedIDValue = appState.selectedItem?.id
         return Group {
-            if appState.items.isEmpty {
+            if appState.isUpdatingList && appState.selectedID == nil {
+                ProgressView().controlSize(.small)
+            } else if appState.items.isEmpty {
                 ContentUnavailableView(
                     appState.searchQuery.isEmpty ? "剪贴板历史为空" : "没有匹配的记录",
                     systemImage: appState.searchQuery.isEmpty ? "clipboard" : "magnifyingglass",
@@ -357,11 +393,11 @@ struct MainPanelView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         if appState.layoutStyle == .list {
-                            LazyVStack(spacing: 2) {
+                            LazyVStack(spacing: 0) {
                                 clipCardRows(selectedIDValue: selectedIDValue, compactGrid: false)
                             }
                             .padding(.horizontal, 8)
-                            .padding(.vertical, 10)
+                            .padding(.vertical, 6)
                             .transition(.opacity)
                         } else {
                             LazyVGrid(
@@ -378,14 +414,14 @@ struct MainPanelView: View {
                     .mask(
                         VStack(spacing: 0) {
                             LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                                .frame(height: 10)
+                                .frame(height: 6)
                             Color.black
                             LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                                .frame(height: 12)
+                                .frame(height: 6)
                         }
                     )
-                    .onChange(of: appState.selectedID) { _, newID in
-                        if let newID {
+                    .onChange(of: appState.keyboardScrollTrigger) { _, _ in
+                        if let newID = appState.selectedID {
                             withAnimation(.easeOut(duration: 0.14)) {
                                 proxy.scrollTo(newID)
                             }
@@ -399,24 +435,33 @@ struct MainPanelView: View {
 
     @ViewBuilder
     private func clipCardRows(selectedIDValue: Int64?, compactGrid: Bool) -> some View {
-        ForEach(Array(appState.items.enumerated()), id: \.element.id) { idx, item in
+        let snapshot = appState.items
+        let total = snapshot.count
+        ForEach(Array(snapshot.enumerated()), id: \.element.id) { idx, item in
+            let isSelected = selectedIDValue == item.id
+            let nextSelected = (idx + 1 < total) && (snapshot[idx + 1].id == selectedIDValue)
             ClipCardView(
                 item: item,
                 index: idx,
-                isSelected: selectedIDValue == item.id,
+                isSelected: isSelected,
                 compactGrid: compactGrid,
+                showBottomDivider: !compactGrid && idx < total - 1 && !isSelected && !nextSelected,
                 database: appState.database,
-                onConfirm: { plainOnly in appState.confirmSelection(asPlainTextOnly: plainOnly, indexOverride: idx) },
+                onHoverChange: { hovering in
+                    appState.handleHoverPreview(for: item, index: idx, hovering: hovering)
+                },
+                onConfirm: { plainOnly in appState.confirmSelection(asPlainTextOnly: plainOnly, clickedID: item.id) },
                 onTogglePin: { appState.togglePin(item) },
                 onToggleFavorite: { appState.toggleFavorite(item) },
                 onDelete: { appState.deleteSelectedOrItem(item) }
             )
             .id(item.id)
+            .onDisappear { appState.handleHoverPreview(for: item, index: idx, hovering: false) }
         }
     }
 
     private var bottomActionBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 14) {
             HStack(spacing: 5) {
                 if appState.isRecordingPaused {
                     Circle()
@@ -429,8 +474,8 @@ struct MainPanelView: View {
                         .animation(.easeOut(duration: 0.16), value: appState.items.count)
                 }
             }
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(.tertiary)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.secondary)
 
             Spacer()
 
@@ -443,17 +488,16 @@ struct MainPanelView: View {
             }
             .buttonStyle(TactileMicroButtonStyle(pressedScale: 0.94))
         }
-        .padding(.horizontal, 13)
-        .padding(.top, 5)
-        .padding(.bottom, 9)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     private func footerHint(key: String, label: String, highlighted: Bool = false) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 5) {
             KeyCapBadge(label: key, prominent: highlighted)
             Text(label)
-                .font(.system(size: 11, weight: highlighted ? .medium : .regular))
-                .foregroundStyle(highlighted ? Color.primary.opacity(0.9) : Color.secondary)
+                .font(.system(size: 12, weight: highlighted ? .medium : .regular))
+                .foregroundStyle(highlighted ? Color.primary.opacity(0.92) : Color.secondary)
         }
     }
 
@@ -464,14 +508,14 @@ struct MainPanelView: View {
             }
         } label: {
             Text(label)
-                .font(.system(size: 10.5, weight: isOn.wrappedValue ? .semibold : .medium, design: .monospaced))
-                .foregroundStyle(isOn.wrappedValue ? Color.primary : Color.secondary.opacity(0.85))
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2.5)
+                .font(.system(size: 11.5, weight: isOn.wrappedValue ? .semibold : .medium, design: .monospaced))
+                .foregroundStyle(isOn.wrappedValue ? Color.primary : Color.secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
                 .contentShape(Capsule())
                 .background(
                     Capsule()
-                        .fill(isOn.wrappedValue ? Color.primary.opacity(0.15) : Color.clear)
+                        .fill(isOn.wrappedValue ? Color.primary.opacity(0.14) : Color.clear)
                 )
         }
         .buttonStyle(TactileMicroButtonStyle(pressedScale: 0.90))
@@ -491,15 +535,15 @@ private struct ToolbarCapsuleIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 13, weight: .medium))
                 .contentTransition(.symbolEffect(.replace))
-                .foregroundStyle(isActive ? Color.accentColor : Color.primary.opacity(0.88))
+                .foregroundStyle(isActive ? Color.accentColor : Color.primary.opacity(0.86))
                 .frame(width: diameter, height: diameter)
                 .background(
                     Circle().fill(
                         isActive
-                            ? Color.accentColor.opacity(0.20)
-                            : (isHovered ? Color.primary.opacity(0.10) : Color.clear)
+                            ? Color.accentColor.opacity(0.18)
+                            : (isHovered ? Color.primary.opacity(0.09) : Color.clear)
                     )
                 )
                 .contentShape(Circle())

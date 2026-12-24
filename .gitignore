@@ -1,6 +1,8 @@
 .build/
 .swiftpm/
-dist/
+dist/*
+!dist/RopyGlass.app/
+!dist/RopyGlass.app/**
 .DS_Store
 *.xcodeproj
 *.xcworkspace

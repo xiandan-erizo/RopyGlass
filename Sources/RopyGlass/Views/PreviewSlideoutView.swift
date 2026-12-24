@@ -54,7 +54,7 @@ struct PreviewSlideoutView: View {
                             )
                     )
 
-                Text("\(item.formattedByteSize) · \(item.copyCount) 次")
+                Text(item.kind == .file && item.byteSize == 0 ? "\(item.copyCount) 次" : "\(item.formattedByteSize) · \(item.copyCount) 次")
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
@@ -75,8 +75,7 @@ struct PreviewSlideoutView: View {
                             isDisabled: tooLargeToEdit,
                             help: tooLargeToEdit ? "内容超过 64 KB，暂不支持行内编辑" : "直接编辑文本内容"
                         ) {
-                            appState.editingDraft = appState.database.fetchFullPlainText(clipID: item.id) ?? item.plainText
-                            appState.isEditingText = true
+                            appState.beginInlineEdit(item)
                         }
                     }
                 }
@@ -104,6 +103,7 @@ struct PreviewSlideoutView: View {
     private var previewContent: some View {
         if appState.isEditingText {
             TextEditor(text: $appState.editingDraft)
+                .disabled(appState.isUpdatingList)
                 .font(.system(size: 12.5, design: .monospaced))
                 .scrollContentBackground(.hidden)
                 .padding(10)
@@ -114,11 +114,19 @@ struct PreviewSlideoutView: View {
             colorSpecimenPreview(hex: hex, nsColor: nsColor)
         } else {
             switch appState.currentPreview {
-            case .quickLookFile(let url, _, _):
+            case .loading:
+                ProgressView().controlSize(.small)
+
+            case .nativeImage(let url):
+                NativeImagePreviewView(url: url, external: appState.selectedItem?.kind == .file)
+                    .id(url)
+
+            case .quickLookFile(let url):
                 QuickLookPreviewRepresentable(url: url)
                     .padding(8)
 
-            case .boundedText(let text, let loadedBytes, let totalBytes, let nextOffset, let wrappedCount, let fileURL):
+            case .boundedText(let preview):
+                let fileURL = preview.fileURL
                 VStack(spacing: 0) {
                     if let fileURL, (appState.selectedItem?.filePaths.count ?? 0) > 1 {
                         HStack {
@@ -142,23 +150,24 @@ struct PreviewSlideoutView: View {
                     }
 
                     TextKit2PreviewRepresentable(
-                        text: text,
+                        preview: preview,
                         isMonospaced: appState.selectedItem?.kind == .code || fileURL != nil
                     )
+                    .id(preview.id)
 
-                    if nextOffset != nil || wrappedCount > 0 {
+                    if preview.hasMore || preview.hardWrappedLines > 0 {
                         truncationBanner(
-                            loadedBytes: loadedBytes,
-                            totalBytes: totalBytes,
-                            hasMore: nextOffset != nil,
-                            wrappedCount: wrappedCount,
+                            loadedBytes: preview.loadedBytes,
+                            totalBytes: preview.totalBytes,
+                            hasMore: preview.hasMore,
+                            wrappedCount: preview.hardWrappedLines,
                             fileURL: fileURL
                         )
                     }
                 }
 
             case .binaryFileMeta(let url, let size, let modifiedAt, let uti):
-                VStack(spacing: 12) {
+                VStack(spacing: 11) {
                     Spacer()
                     Image(nsImage: AppIconCache.shared.fileIcon(forPath: url.path))
                         .resizable()
@@ -167,9 +176,16 @@ struct PreviewSlideoutView: View {
                     Text(url.lastPathComponent)
                         .font(.system(size: 14, weight: .semibold))
                         .multilineTextAlignment(.center)
-                    Text("\(uti) · \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))")
+                    Text(size > 0 ? "\(uti) · \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))" : uti)
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
+                    Text(url.deletingLastPathComponent().path)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 8)
                     if let modifiedAt {
                         Text("修改时间：\(modifiedAt.formatted(date: .abbreviated, time: .shortened))")
                             .font(.system(size: 11))
@@ -217,7 +233,6 @@ struct PreviewSlideoutView: View {
                             .onTapGesture {
                                 if entry.exists && !entry.isDirectory {
                                     appState.selectedSubFilePath = entry.url.path
-                                    appState.previewByteLimit = BoundedPreviewLoader.chunkBudgetBytes
                                     appState.refreshBoundedPreview()
                                 } else {
                                     NSWorkspace.shared.activateFileViewerSelecting([entry.url])
