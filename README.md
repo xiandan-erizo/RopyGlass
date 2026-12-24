@@ -27,6 +27,10 @@ open dist/RopyGlass.app
 ROPY_BENCH=1 ./Scripts/test.sh -c release --filter PerformanceTests
 ```
 
+## 许可证
+
+本项目采用 MIT + NO CLAUDE License (MITNC-1.0)，详见 [LICENSE](LICENSE)。
+
 ## 默认快捷键
 
 | 快捷键 | 功能 |
