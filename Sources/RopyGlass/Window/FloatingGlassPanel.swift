@@ -79,6 +79,7 @@ final class FloatingGlassPanel: NSPanel, NSWindowDelegate {
         hideTask = nil
 
         let wasVisible = isShown && isVisible
+        appState.monitor?.pollPasteboard()
         appState.prepareForDisplay()
 
         let targetWidth = (appState.isPreviewOpen && !appState.isShowingSettings) ? Self.expandedWidth : Self.baseWidth

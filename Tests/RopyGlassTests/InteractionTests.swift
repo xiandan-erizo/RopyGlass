@@ -209,4 +209,112 @@ struct InteractionTests {
         #expect(image.imageData == png)
         #expect(image.imageWidth == 8)
     }
+
+    @Test func missingFileLeavesClipboardIntactAndPlainOnlyStillCopiesPath() async throws {
+        let history = try TestHistory()
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("before", forType: .string)
+        let missing = history.root.appending(path: "deleted.pdf").path
+        let payload = try #require(ClipboardSnapshot.files([missing]).payload())
+        try history.db.upsert(payload, maxRegularRecords: 300)
+        let state = AppState(database: history.db)
+        state.monitor = ClipboardMonitor(appState: state, pasteboard: board)
+        state.prepareForDisplay()
+        await state.reloadTask?.value
+        state.confirmSelection(asPlainTextOnly: false)
+        await state.pasteTask?.value
+        #expect(state.errorMessage != nil)
+        #expect(!state.errorRequiresFullDiskAccess)
+        #expect(state.errorFallbackPaths == [missing])
+        #expect(board.string(forType: .string) == "before")
+
+        state.confirmSelection(asPlainTextOnly: true)
+        await state.pasteTask?.value
+        #expect(state.errorMessage == nil)
+        #expect(board.string(forType: .string) == missing)
+    }
+
+    @Test func unreadableFileReportsPermissionAndLeavesClipboardIntact() async throws {
+        let history = try TestHistory()
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("before", forType: .string)
+        let restricted = history.root.appending(path: "locked.mp4")
+        try Data("video".utf8).write(to: restricted)
+        try #require(chmod(restricted.path, 0) == 0)
+        defer { _ = chmod(restricted.path, 0o644) }
+
+        let payload = try #require(ClipboardSnapshot.files([restricted.path]).payload())
+        try history.db.upsert(payload, maxRegularRecords: 300)
+        let state = AppState(database: history.db)
+        state.monitor = ClipboardMonitor(appState: state, pasteboard: board)
+        state.prepareForDisplay()
+        await state.reloadTask?.value
+        state.confirmSelection(asPlainTextOnly: false)
+        await state.pasteTask?.value
+        #expect(state.errorMessage != nil)
+        #expect(state.errorRequiresFullDiskAccess)
+        #expect(state.errorFallbackPaths == [restricted.path])
+        #expect(board.string(forType: .string) == "before")
+
+        state.copyFallbackPaths()
+        #expect(state.errorMessage == nil)
+        #expect(!state.errorRequiresFullDiskAccess)
+        #expect(board.string(forType: .string) == restricted.path)
+    }
+
+    @Test func multiFileAndDirectoryPublishSynthesizeFilenames() async throws {
+        let history = try TestHistory()
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let state = AppState(database: history.db)
+        let monitor = ClipboardMonitor(appState: state, pasteboard: board)
+
+        let a = history.root.appending(path: "alpha.txt")
+        let b = history.root.appending(path: "beta.txt")
+        let dir = history.root.appending(path: "folder", directoryHint: .isDirectory)
+        try Data("a".utf8).write(to: a)
+        try Data("b".utf8).write(to: b)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let multiPayload = try #require(ClipboardSnapshot.files([a.path, b.path]).payload())
+        try history.db.upsert(multiPayload, maxRegularRecords: 300)
+        let multiItem = try #require(history.db.fetchClips(SearchCriteria()).first)
+        let preparedMulti = try await PasteService.prepare(item: multiItem, database: history.db, plainOnly: false)
+        try PasteService.publish(preparedMulti, monitor: monitor)
+        let readMulti = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        #expect(readMulti?.map(\.path) == [a.path, b.path])
+        let plistPaths = board.propertyList(forType: .init("NSFilenamesPboardType")) as? [String]
+        #expect(plistPaths == [a.path, b.path])
+
+        let dirPayload = try #require(ClipboardSnapshot.files([dir.path]).payload())
+        try history.db.upsert(dirPayload, maxRegularRecords: 300)
+        let dirItem = try #require(history.db.fetchClips(SearchCriteria()).first { $0.filePaths == [dir.path] })
+        let preparedDir = try await PasteService.prepare(item: dirItem, database: history.db, plainOnly: false)
+        try PasteService.publish(preparedDir, monitor: monitor)
+        let readDir = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        #expect(readDir?.map(\.path) == [dir.path])
+    }
+
+    @Test func fileReferenceURLUsesFilenamesFallbackDuringCapture() async throws {
+        let history = try TestHistory()
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let state = AppState(database: history.db)
+        let monitor = ClipboardMonitor(appState: state, pasteboard: board)
+        let realPath = history.root.appending(path: "doc.pdf").path
+
+        let item = NSPasteboardItem()
+        item.setString("file:///.file/id=6571367.12345678", forType: .fileURL)
+        board.clearContents()
+        board.writeObjects([item])
+        board.setPropertyList([realPath], forType: .init("NSFilenamesPboardType"))
+        monitor.pollPasteboard()
+        await flush(state)
+
+        let saved = try #require(history.db.fetchClips(SearchCriteria()).first)
+        #expect(saved.kind == .file)
+        #expect(saved.filePaths == [realPath])
+    }
 }

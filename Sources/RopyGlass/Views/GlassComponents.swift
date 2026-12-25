@@ -153,32 +153,99 @@ struct KeyCapBadge: View {
     }
 }
 
-/// Exterior-only double drop shadow that keeps glass interiors 100% crystal pure without muddy darkening.
-struct OuterIslandShadow<S: Shape>: View {
-    let shape: S
+/// Exterior-only hardware CoreAnimation shadow that keeps glass interiors 100% translucent without SwiftUI offscreen compositingGroups.
+struct ExteriorShadowView: NSViewRepresentable {
+    /// Pass `nil` for a capsule (`height / 2` corner radius).
+    var cornerRadius: CGFloat?
     var ambientRadius: CGFloat = 11
     var ambientY: CGFloat = 6
     var ambientOpacity: Double = 0.22
-    var contactOpacity: Double = 0.11
+    var isDark: Bool
 
-    @Environment(\.colorScheme) private var colorScheme
+    final class ShadowHostView: NSView {
+        private let pad: CGFloat = 26
+        private let clipContainer = CALayer()
+        private let shadowLayer = CALayer()
+        private let cutoutMask = CAShapeLayer()
+        private var lastSize: CGSize = .zero
+        private var lastRadius: CGFloat = -1
 
-    var body: some View {
-        let darkBoost: Double = colorScheme == .dark ? 1.25 : 0.88
-        let pad: CGFloat = 24
-        ZStack {
-            shape
-                .fill(Color.black)
-                .shadow(color: .black.opacity(ambientOpacity * darkBoost), radius: ambientRadius, x: 0, y: ambientY)
-                .shadow(color: .black.opacity(contactOpacity * darkBoost), radius: 2.5, x: 0, y: 1)
-                .overlay {
-                    shape.blendMode(.destinationOut)
-                }
-                .padding(pad)
-                .compositingGroup()
+        var cornerRadius: CGFloat? {
+            didSet { if oldValue != cornerRadius { updatePaths() } }
         }
-        .padding(-pad)
-        .allowsHitTesting(false)
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layer?.masksToBounds = false
+            clipContainer.masksToBounds = false
+            shadowLayer.masksToBounds = false
+            shadowLayer.backgroundColor = nil
+            shadowLayer.shadowColor = NSColor.black.cgColor
+            cutoutMask.fillRule = .evenOdd
+            cutoutMask.fillColor = NSColor.black.cgColor
+            clipContainer.mask = cutoutMask
+            clipContainer.addSublayer(shadowLayer)
+            layer?.addSublayer(clipContainer)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func applyStyle(radius: CGFloat, yOffset: CGFloat, opacity: Double, isDark: Bool) {
+            let darkBoost: Double = isDark ? 1.25 : 0.88
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            shadowLayer.shadowRadius = radius
+            shadowLayer.shadowOffset = CGSize(width: 0, height: -yOffset)
+            shadowLayer.shadowOpacity = Float(min(1.0, opacity * darkBoost))
+            CATransaction.commit()
+        }
+
+        override func layout() {
+            super.layout()
+            updatePaths()
+        }
+
+        private func updatePaths() {
+            let size = bounds.size
+            guard size.width > 0, size.height > 0 else { return }
+            let resolvedRadius = min(cornerRadius ?? (size.height / 2), min(size.width, size.height) / 2)
+            guard size != lastSize || resolvedRadius != lastRadius else { return }
+            lastSize = size
+            lastRadius = resolvedRadius
+
+            let outerRect = CGRect(x: 0, y: 0, width: size.width + pad * 2, height: size.height + pad * 2)
+            let innerInContainer = CGRect(x: pad, y: pad, width: size.width, height: size.height)
+            let localInner = CGRect(origin: .zero, size: size)
+            let innerPath = CGPath(roundedRect: localInner, cornerWidth: resolvedRadius, cornerHeight: resolvedRadius, transform: nil)
+            let cutoutPath = CGMutablePath()
+            cutoutPath.addRect(outerRect)
+            cutoutPath.addRoundedRect(in: innerInContainer, cornerWidth: resolvedRadius, cornerHeight: resolvedRadius)
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            clipContainer.frame = CGRect(x: -pad, y: -pad, width: outerRect.width, height: outerRect.height)
+            shadowLayer.frame = innerInContainer
+            shadowLayer.shadowPath = innerPath
+            cutoutMask.frame = outerRect
+            cutoutMask.path = cutoutPath
+            CATransaction.commit()
+        }
+    }
+
+    func makeNSView(context: Context) -> ShadowHostView {
+        let view = ShadowHostView()
+        view.cornerRadius = cornerRadius
+        view.applyStyle(radius: ambientRadius, yOffset: ambientY, opacity: ambientOpacity, isDark: isDark)
+        return view
+    }
+
+    func updateNSView(_ nsView: ShadowHostView, context: Context) {
+        nsView.cornerRadius = cornerRadius
+        nsView.applyStyle(radius: ambientRadius, yOffset: ambientY, opacity: ambientOpacity, isDark: isDark)
     }
 }
 
@@ -216,7 +283,13 @@ struct IslandSurfaceModifier: ViewModifier {
                         )
                         .allowsHitTesting(false)
                 }
-                .background { OuterIslandShadow(shape: shape) }
+                .background {
+                    ExteriorShadowView(
+                        cornerRadius: cornerRadius,
+                        isDark: colorScheme == .dark
+                    )
+                    .allowsHitTesting(false)
+                }
         } else {
             content
                 .background(Color.primary.opacity(0.02))
@@ -239,13 +312,14 @@ struct CapsuleSurfaceModifier: ViewModifier {
             content
                 .glassEffect(interactive ? baseGlass.interactive() : baseGlass, in: .capsule)
                 .background {
-                    OuterIslandShadow(
-                        shape: Capsule(style: .continuous),
+                    ExteriorShadowView(
+                        cornerRadius: nil,
                         ambientRadius: 9,
                         ambientY: 4,
                         ambientOpacity: 0.16,
-                        contactOpacity: 0.08
+                        isDark: colorScheme == .dark
                     )
+                    .allowsHitTesting(false)
                 }
         } else {
             content
@@ -378,17 +452,17 @@ private actor ImageDecoder {
 
 @MainActor
 final class ImageCache {
-    static let thumbnail = ImageCache(maxPixel: 480, count: 80)
-    static let preview = ImageCache(maxPixel: 1600, count: 16)
+    static let thumbnail = ImageCache(maxPixel: 320, count: 40, costLimit: 10 * 1024 * 1024)
+    static let preview = ImageCache(maxPixel: 1600, count: 8, costLimit: 24 * 1024 * 1024)
     private let decoder = ImageDecoder()
     private let cache = NSCache<NSURL, NSImage>()
     private let maxPixel: Int
     private var generation = 0
 
-    private init(maxPixel: Int, count: Int) {
+    private init(maxPixel: Int, count: Int, costLimit: Int) {
         self.maxPixel = maxPixel
         cache.countLimit = count
-        cache.totalCostLimit = 32 * 1024 * 1024
+        cache.totalCostLimit = costLimit
     }
 
     func cached(_ url: URL) -> NSImage? { cache.object(forKey: url as NSURL) }

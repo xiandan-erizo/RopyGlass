@@ -138,6 +138,19 @@ struct SettingsView: View {
                     }
 
                     Section {
+                        row("lock.shield", "完全磁盘访问权限") {
+                            Button("打开系统设置…") {
+                                appState.openFullDiskAccessSettings()
+                            }
+                            .controlSize(.small)
+                        }
+                    } header: {
+                        Text("文件复制权限")
+                    } footer: {
+                        Text("复制「下载 / 桌面 / 文稿」及微信、飞书等应用目录中的文件时，macOS 要求剪贴板工具具备读取权限，否则系统会拦截剪贴板里的文件链接。")
+                    }
+
+                    Section {
                         ForEach(appState.ignoredBundleIDs.sorted(), id: \.self) { id in
                             HStack(spacing: 10) {
                                 if let icon = AppIconCache.shared.icon(forBundleID: id) {

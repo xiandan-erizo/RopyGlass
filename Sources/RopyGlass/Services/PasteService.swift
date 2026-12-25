@@ -1,11 +1,17 @@
 import AppKit
+import Darwin
 import ImageIO
 
 enum PasteService {
+    struct PreparedFile: Equatable {
+        let path: String
+        let isDirectory: Bool
+    }
+
     enum Prepared {
         case text(String, rtf: Data?)
         case image(Data)
-        case files([String], pixels: Pixels?)
+        case files([PreparedFile], pixels: Pixels?)
     }
 
     struct Pixels {
@@ -34,8 +40,7 @@ enum PasteService {
         case .file:
             guard !item.filePaths.isEmpty else { throw HistoryError.missingContent }
             if plainOnly { return .text(item.filePaths.joined(separator: "\n"), rtf: nil) }
-            let pixels = item.filePaths.count == 1 ? filePixels(item.filePaths[0]) : nil
-            return .files(item.filePaths, pixels: pixels)
+            return try prepareFiles(item.filePaths)
         case .image:
             guard let sidecar = item.sidecarFilename else { throw HistoryError.missingContent }
             let data = try Data(contentsOf: database.sidecarURL(for: sidecar))
@@ -51,12 +56,109 @@ enum PasteService {
         }
     }
 
-    private static func filePixels(_ path: String) -> Pixels? {
-        let url = ClipFile.url(path)
-        guard ClipFile.imageExtensions.contains(url.pathExtension.lowercased()), ClipFile.canInspect(path),
-              let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), info.isRegularFile == true,
-              let size = info.fileSize, (1...24 * 1024 * 1024).contains(size),
-              let data = try? Data(contentsOf: url), data.count == size, !Task.isCancelled,
+    private static func prepareFiles(_ paths: [String]) throws -> Prepared {
+        var prepared: [PreparedFile] = []
+        prepared.reserveCapacity(paths.count)
+        var pixels: Pixels?
+
+        for path in paths {
+            try Task.checkCancellation()
+            let name = (path as NSString).lastPathComponent
+            guard ClipFile.isValidPath(path), !ClipFile.isDevice(path) else {
+                throw HistoryError.fileUnavailable(name: name.isEmpty ? path : name, paths: paths)
+            }
+            if ClipFile.isNetworkOrDevice(path) {
+                prepared.append(PreparedFile(path: path, isDirectory: false))
+                continue
+            }
+
+            let fd = open(path, O_RDONLY | O_NONBLOCK)
+            guard fd >= 0 else {
+                switch errno {
+                case EPERM, EACCES:
+                    throw HistoryError.filePermissionDenied(paths: paths, requiresFullDiskAccess: ClipFile.isAppDataPath(path))
+                case ENOENT, ENOTDIR:
+                    throw HistoryError.fileMissing(name: name, paths: paths)
+                default:
+                    throw HistoryError.fileUnavailable(name: name, paths: paths)
+                }
+            }
+
+            var st = stat()
+            guard fstat(fd, &st) == 0 else {
+                let code = errno
+                close(fd)
+                if code == EPERM || code == EACCES {
+                    throw HistoryError.filePermissionDenied(paths: paths, requiresFullDiskAccess: ClipFile.isAppDataPath(path))
+                }
+                throw HistoryError.fileUnavailable(name: name, paths: paths)
+            }
+
+            let mode = st.st_mode & S_IFMT
+            if mode == S_IFDIR {
+                // Exercise directory read access so TCC-denied directories fail here instead of silently in pboard.
+                if let dir = fdopendir(fd) {
+                    errno = 0
+                    _ = readdir(dir)
+                    let readErr = errno
+                    closedir(dir)
+                    if readErr == EPERM || readErr == EACCES {
+                        throw HistoryError.filePermissionDenied(paths: paths, requiresFullDiskAccess: ClipFile.isAppDataPath(path))
+                    }
+                } else {
+                    let code = errno
+                    close(fd)
+                    if code == EPERM || code == EACCES {
+                        throw HistoryError.filePermissionDenied(paths: paths, requiresFullDiskAccess: ClipFile.isAppDataPath(path))
+                    }
+                    throw HistoryError.fileUnavailable(name: name, paths: paths)
+                }
+                prepared.append(PreparedFile(path: path, isDirectory: true))
+                continue
+            }
+
+            guard mode == S_IFREG else {
+                close(fd)
+                throw HistoryError.fileUnavailable(name: name, paths: paths)
+            }
+
+            if paths.count == 1 {
+                pixels = filePixels(path: path, fd: fd, size: Int64(st.st_size))
+            }
+            close(fd)
+            prepared.append(PreparedFile(path: path, isDirectory: false))
+        }
+
+        return .files(prepared, pixels: pixels)
+    }
+
+    private static func filePixels(path: String, fd: Int32, size: Int64) -> Pixels? {
+        let ext = (path as NSString).pathExtension.lowercased()
+        guard ClipFile.imageExtensions.contains(ext),
+              (1...Int64(24 * 1024 * 1024)).contains(size),
+              ClipFile.hasNoUserSymlink(path) else { return nil }
+
+        let target = Int(size)
+        var data = Data(count: target)
+        var offset = 0
+        let ok = data.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            while offset < target {
+                if Task.isCancelled { return false }
+                let n = Darwin.read(fd, base.advanced(by: offset), target - offset)
+                if n > 0 {
+                    offset += n
+                } else if n == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return offset == target
+        }
+        guard ok, !Task.isCancelled,
               let source = CGImageSourceCreateWithData(data as CFData, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int,
@@ -84,9 +186,9 @@ enum PasteService {
             let item = NSPasteboardItem()
             guard item.setData(data, forType: .png) else { throw HistoryError.pasteFailed }
             items = [item]
-        case .files(let paths, let pixels):
-            items = try paths.map { path in
-                let url = ClipFile.url(path)
+        case .files(let files, let pixels):
+            items = try files.map { file in
+                let url = ClipFile.url(file.path, isDirectory: file.isDirectory)
                 let item = NSPasteboardItem()
                 guard item.setString(url.absoluteString, forType: .fileURL) else { throw HistoryError.pasteFailed }
                 if let pixels {
@@ -101,8 +203,9 @@ enum PasteService {
             }
         }
         pb.clearContents()
+        // AppKit synthesizes NSFilenamesPboardType automatically from public.file-url; calling
+        // setPropertyList afterward breaks CFPasteboard sandbox extension validation (-20).
         guard pb.writeObjects(items) else { throw HistoryError.pasteFailed }
-        if case .files(let paths, _) = prepared { pb.setPropertyList(paths, forType: .init("NSFilenamesPboardType")) }
         monitor?.skipCurrentContents()
     }
 

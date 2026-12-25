@@ -12,6 +12,7 @@ struct ClipCardView: View {
     let onConfirm: (Bool) -> Void
     let onTogglePin: () -> Void
     let onToggleFavorite: () -> Void
+    let onRevealInFinder: (() -> Void)?
     let onDelete: () -> Void
 
     @State private var isHovered = false
@@ -48,6 +49,18 @@ struct ClipCardView: View {
         .onTapGesture {
             let plainOnly = NSEvent.modifierFlags.contains(.shift) || NSEvent.modifierFlags.contains(.option)
             onConfirm(plainOnly)
+        }
+        .modifier(OptionalFileDragModifier(dragURL: dragExportURL))
+    }
+
+    private var dragExportURL: URL? {
+        switch item.kind {
+        case .file:
+            return item.filePaths.first.map { ClipFile.url($0) }
+        case .image:
+            return item.sidecarFilename.map { database.sidecarURL(for: $0) }
+        default:
+            return nil
         }
     }
 
@@ -541,6 +554,14 @@ struct ClipCardView: View {
 
     private var hoverActionsPill: some View {
         HStack(spacing: 1) {
+            if let onRevealInFinder {
+                CardHoverActionButton(
+                    symbol: "folder",
+                    tint: .secondary,
+                    help: "在访达中显示 (⌘R)",
+                    action: onRevealInFinder
+                )
+            }
             CardHoverActionButton(
                 symbol: item.isFavorite ? "star.fill" : "star",
                 tint: item.isFavorite ? .yellow : .secondary,
@@ -606,5 +627,19 @@ private struct CardHoverActionButton: View {
             }
         }
         .help(help)
+    }
+}
+
+private struct OptionalFileDragModifier: ViewModifier {
+    let dragURL: URL?
+
+    func body(content: Content) -> some View {
+        if let dragURL {
+            content.onDrag {
+                NSItemProvider(object: dragURL as NSURL)
+            }
+        } else {
+            content
+        }
     }
 }

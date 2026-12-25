@@ -23,8 +23,21 @@ if [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
 fi
 chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
-echo "==> [3/3] Ad-hoc signing ${APP_NAME}.app..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ]; then
+    if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"RopyGlass Local Dev"'; then
+        SIGN_IDENTITY="RopyGlass Local Dev"
+    else
+        SIGN_IDENTITY="-"
+    fi
+fi
+
+if [ "$SIGN_IDENTITY" = "-" ]; then
+    echo "==> [3/3] Ad-hoc signing ${APP_NAME}.app..."
+else
+    echo "==> [3/3] Signing ${APP_NAME}.app with '${SIGN_IDENTITY}'..."
+fi
+codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 
 echo ""
 echo "Done! App bundle created at: $APP_BUNDLE"

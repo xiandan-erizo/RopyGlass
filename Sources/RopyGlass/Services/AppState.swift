@@ -22,9 +22,18 @@ final class AppState {
     private var pendingConfirm: (plainOnly: Bool, index: Int?, changeCount: Int)?
     private(set) var isUpdatingList = false
     var errorMessage: String?
+    var errorRequiresFullDiskAccess: Bool = false
+    var errorFallbackPaths: [String]? = nil
 
     // Query & View State
-    var items: [ClipItem] = []
+    var items: [ClipItem] = [] {
+        didSet {
+            var map: [Int64: Int] = Dictionary(minimumCapacity: items.count)
+            for (idx, item) in items.enumerated() { map[item.id] = idx }
+            itemIndexByID = map
+        }
+    }
+    @ObservationIgnored private var itemIndexByID: [Int64: Int] = [:]
     var selectedID: Int64?
     var keyboardScrollTrigger: Int = 0
     var searchQuery: String = "" {
@@ -72,6 +81,7 @@ final class AppState {
     @ObservationIgnored private var hoverOwnsPreview = false
     @ObservationIgnored private var pointerOverPreview = false
     @ObservationIgnored private var editTask: Task<Void, Never>?
+    @ObservationIgnored private var idleCleanupTask: Task<Void, Never>?
 
     var isShowingSettings: Bool = false {
         didSet {
@@ -88,7 +98,12 @@ final class AppState {
         }
     }
     var pendingClearAction: ClearHistoryAction?
-    var suppressAutoHide: Bool = false
+    private var isSelectingIgnoredApp: Bool = false
+    private var filePasteSuppressionCount: Int = 0
+    var suppressAutoHide: Bool {
+        get { isSelectingIgnoredApp || filePasteSuppressionCount > 0 }
+        set { isSelectingIgnoredApp = newValue }
+    }
     var selectedSubFilePath: String?
     var currentPreview: BoundedPreviewResult = .unavailable(reason: "未选择记录")
     var isEditingText: Bool = false
@@ -162,8 +177,12 @@ final class AppState {
     }
 
     var selectedItem: ClipItem? {
-        guard let selectedID else { return nil }
-        return items.first(where: { $0.id == selectedID })
+        guard let selectedID, let idx = itemIndexByID[selectedID], items.indices.contains(idx) else { return nil }
+        return items[idx]
+    }
+
+    func index(of clipID: Int64) -> Int? {
+        itemIndexByID[clipID]
     }
 
     /// Submit synchronously in event order, including the expensive part of a capture.
@@ -209,8 +228,45 @@ final class AppState {
         enqueueWrite({ try $0.clearHistory(action) }, changingList: true)
     }
 
+    func clearError() {
+        errorMessage = nil
+        errorRequiresFullDiskAccess = false
+        errorFallbackPaths = nil
+    }
+
+    func presentError(_ error: Error) {
+        errorMessage = error.localizedDescription
+        switch error {
+        case HistoryError.filePermissionDenied(let paths, _):
+            errorRequiresFullDiskAccess = true
+            errorFallbackPaths = paths
+        case HistoryError.fileMissing(_, let paths), HistoryError.fileUnavailable(_, let paths):
+            errorRequiresFullDiskAccess = false
+            errorFallbackPaths = paths
+        default:
+            errorRequiresFullDiskAccess = false
+            errorFallbackPaths = nil
+        }
+    }
+
+    func openFullDiskAccessSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func copyFallbackPaths() {
+        guard let paths = errorFallbackPaths, !paths.isEmpty else { return }
+        PasteService.writePlainText(paths.joined(separator: "\n"), monitor: monitor)
+        clearError()
+        if !isWindowPinned { onRequestClosePanel?() }
+    }
+
     func prepareForDisplay() {
+        idleCleanupTask?.cancel()
+        idleCleanupTask = nil
         panelActive = true
+        clearError()
         if favoritesOnly {
             favoritesOnly = false // triggers reloadItems(resetSelection: true) via didSet
         } else {
@@ -225,12 +281,26 @@ final class AppState {
 
     func willHidePanel() {
         panelActive = false
+        clearError()
         reloadTask?.cancel()
         pasteTask?.cancel()
         releaseHoverPreview()
         previewTask?.cancel()
         editTask?.cancel()
         pendingConfirm = nil
+        scheduleIdleCleanup()
+    }
+
+    private func scheduleIdleCleanup() {
+        idleCleanupTask?.cancel()
+        let db = database
+        let queue = writer
+        idleCleanupTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            guard let self, !Task.isCancelled, !self.panelActive else { return }
+            ImageCache.thumbnail.clear()
+            queue.async { db.checkpointIfNeeded() }
+        }
     }
 
     func resetPreviewOnHide() {
@@ -456,16 +526,22 @@ final class AppState {
         else if let idx = indexOverride { target = items.indices.contains(idx) ? items[idx] : nil }
         else { target = selectedItem }
         guard let item = target else { return }
+        clearError()
         pasteTask?.cancel()
         let db = database
+        let holdPanelForFileAccess = item.kind == .file && !asPlainTextOnly
+        if holdPanelForFileAccess { filePasteSuppressionCount += 1 }
         pasteTask = Task { [weak self] in
+            defer {
+                if holdPanelForFileAccess { self?.filePasteSuppressionCount -= 1 }
+            }
             do {
                 let prepared = try await PasteService.prepare(item: item, database: db, plainOnly: asPlainTextOnly)
                 guard let self, !Task.isCancelled, self.panelActive, self.pasteboard.changeCount == count else { return }
                 try PasteService.publish(prepared, monitor: self.monitor)
                 if !self.isWindowPinned { self.onRequestClosePanel?() }
             } catch {
-                if !Task.isCancelled { self?.errorMessage = error.localizedDescription }
+                if !Task.isCancelled { self?.presentError(error) }
             }
         }
     }
@@ -478,6 +554,13 @@ final class AppState {
     func toggleFavorite(_ item: ClipItem) {
         guard !isUpdatingList else { return }
         enqueueWrite({ try $0.setFavorite(clipID: item.id, favorite: !item.isFavorite) }, changingList: true)
+    }
+
+    func revealInFinder(_ item: ClipItem) {
+        guard item.kind == .file, !item.filePaths.isEmpty else { return }
+        let urls = item.filePaths.map { ClipFile.url($0) }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
+        if !isWindowPinned { onRequestClosePanel?() }
     }
 
     func deleteSelectedOrItem(_ item: ClipItem? = nil) {

@@ -17,15 +17,34 @@ struct NewClipPayload {
     var rtfData: Data?
 }
 
-enum HistoryError: LocalizedError {
-    case missingContent, editTooLarge, cleanupFailed, pasteFailed
+enum HistoryError: LocalizedError, Equatable {
+    case missingContent
+    case editTooLarge
+    case cleanupFailed
+    case pasteFailed
+    case filePermissionDenied(paths: [String], requiresFullDiskAccess: Bool)
+    case fileMissing(name: String, paths: [String])
+    case fileUnavailable(name: String, paths: [String])
 
     var errorDescription: String? {
         switch self {
-        case .missingContent: return "记录不存在或正文不完整，未写入剪贴板。"
-        case .editTooLarge: return "编辑内容超过 64 KiB，请缩短后保存。"
-        case .cleanupFailed: return "部分缓存文件未能清除，请重试清除操作。"
-        case .pasteFailed: return "无法写入剪贴板。"
+        case .missingContent:
+            return "记录不存在或正文不完整，未写入剪贴板。"
+        case .editTooLarge:
+            return "编辑内容超过 64 KiB，请缩短后保存。"
+        case .cleanupFailed:
+            return "部分缓存文件未能清除，请重试清除操作。"
+        case .pasteFailed:
+            return "无法写入剪贴板。"
+        case .filePermissionDenied(_, let requiresFullDiskAccess):
+            if requiresFullDiskAccess {
+                return "没有权限访问该应用目录（如微信/飞书），macOS 会拦截文件复制。请开启「完全磁盘访问权限」。"
+            }
+            return "没有权限访问该文件夹，macOS 会拦截文件复制。请在系统设置中授权文件夹或「完全磁盘访问权限」。"
+        case .fileMissing(let name, _):
+            return "原文件「\(name)」已移动或删除，无法作为文件复制。"
+        case .fileUnavailable(let name, _):
+            return "无法读取「\(name)」，未写入剪贴板。"
         }
     }
 }
@@ -37,6 +56,7 @@ final class ClipDatabase: @unchecked Sendable {
     private let dbPath: String
     private let db: OpaquePointer
     private let writeLock = NSLock()
+    private var hasWritesSinceCheckpoint = false
 
     init(customDirectory: URL? = nil) throws {
         let base = customDirectory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -49,6 +69,7 @@ final class ClipDatabase: @unchecked Sendable {
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
+        PRAGMA wal_autocheckpoint = 200;
         CREATE TABLE IF NOT EXISTS clips (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             content_hash TEXT NOT NULL UNIQUE,
@@ -77,6 +98,7 @@ final class ClipDatabase: @unchecked Sendable {
         DROP TRIGGER IF EXISTS clips_au;
         DROP TABLE IF EXISTS clips_fts;
         """)
+        checkpointIfNeeded(force: true)
     }
 
     deinit { sqlite3_close(db) }
@@ -126,6 +148,7 @@ final class ClipDatabase: @unchecked Sendable {
         do {
             result = try body(&changes)
             try exec("COMMIT;")
+            hasWritesSinceCheckpoint = true
         } catch {
             try? exec("ROLLBACK;")
             try? removeFiles(changes.created)
@@ -134,6 +157,18 @@ final class ClipDatabase: @unchecked Sendable {
         // A failed COMMIT must never leave an old record pointing at a deleted file.
         try removeFiles(changes.obsolete)
         return result
+    }
+
+    func checkpointIfNeeded(force: Bool = false) {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        guard force || hasWritesSinceCheckpoint else { return }
+        var logFrames: Int32 = 0
+        var checkpointedFrames: Int32 = 0
+        let status = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, &logFrames, &checkpointedFrames)
+        if status == SQLITE_OK {
+            hasWritesSinceCheckpoint = false
+        }
     }
 
     private func store(_ data: Data, named name: String, changes: inout PayloadChanges) throws -> String {
@@ -216,7 +251,10 @@ final class ClipDatabase: @unchecked Sendable {
     }
 
     func updateOCRText(clipID: Int64, ocrText: String) throws {
-        try writeLock.withLock { try run("UPDATE clips SET ocr_text=? WHERE id=?", [.text(ocrText), .integer(clipID)]) }
+        try writeLock.withLock {
+            try run("UPDATE clips SET ocr_text=? WHERE id=?", [.text(ocrText), .integer(clipID)])
+            hasWritesSinceCheckpoint = true
+        }
     }
 
     @discardableResult
@@ -254,11 +292,17 @@ final class ClipDatabase: @unchecked Sendable {
     }
 
     func setPinned(clipID: Int64, pinned: Bool) throws {
-        try writeLock.withLock { try run("UPDATE clips SET is_pinned=? WHERE id=?", [.integer(pinned ? 1 : 0), .integer(clipID)]) }
+        try writeLock.withLock {
+            try run("UPDATE clips SET is_pinned=? WHERE id=?", [.integer(pinned ? 1 : 0), .integer(clipID)])
+            hasWritesSinceCheckpoint = true
+        }
     }
 
     func setFavorite(clipID: Int64, favorite: Bool) throws {
-        try writeLock.withLock { try run("UPDATE clips SET is_favorite=? WHERE id=?", [.integer(favorite ? 1 : 0), .integer(clipID)]) }
+        try writeLock.withLock {
+            try run("UPDATE clips SET is_favorite=? WHERE id=?", [.integer(favorite ? 1 : 0), .integer(clipID)])
+            hasWritesSinceCheckpoint = true
+        }
     }
 
     private func delete(where predicate: String, changes: inout PayloadChanges) throws {
@@ -285,6 +329,7 @@ final class ClipDatabase: @unchecked Sendable {
                 if let name = kept.text(1) { changes.obsolete.remove(name) }
             }
         }
+        checkpointIfNeeded(force: true)
     }
 
     func trimOverflow(maxRegularRecords: Int) throws {

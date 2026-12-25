@@ -75,14 +75,48 @@ struct MainPanelView: View {
         .clipShape(RoundedRectangle(cornerRadius: deboxed ? 0 : FloatingGlassPanel.islandCornerRadius, style: .continuous))
         .overlay(alignment: .bottom) {
             if let message = appState.errorMessage {
-                HStack {
-                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
-                    Text(message).font(.callout).lineLimit(3)
-                    Button { appState.errorMessage = nil } label: { Image(systemName: "xmark") }
-                        .buttonStyle(.plain).help("关闭提示")
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: appState.errorRequiresFullDiskAccess ? "lock.shield.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .padding(.top, 1)
+                        Text(message)
+                            .font(.system(size: 12))
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button { appState.clearError() } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("关闭提示")
+                    }
+
+                    if appState.errorRequiresFullDiskAccess || appState.errorFallbackPaths != nil {
+                        HStack(spacing: 8) {
+                            if appState.errorRequiresFullDiskAccess {
+                                GlassCapsuleActionButton(title: "前往授权", symbol: "gearshape", prominent: true) {
+                                    appState.openFullDiskAccessSettings()
+                                }
+                            }
+                            if appState.errorFallbackPaths != nil {
+                                GlassCapsuleActionButton(title: "复制路径", symbol: "doc.on.doc") {
+                                    appState.copyFallbackPaths()
+                                }
+                            }
+                            Spacer()
+                        }
+                    }
                 }
-                .padding(10)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                .padding(12)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.14 : 0.45), lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
                 .padding(26)
             }
         }
@@ -121,6 +155,10 @@ struct MainPanelView: View {
             return .handled
         }
         .onKeyPress(.escape) {
+            if appState.errorMessage != nil {
+                appState.clearError()
+                return .handled
+            }
             if appState.pendingClearAction != nil {
                 appState.pendingClearAction = nil
                 return .handled
@@ -411,15 +449,6 @@ struct MainPanelView: View {
                             .transition(.opacity)
                         }
                     }
-                    .mask(
-                        VStack(spacing: 0) {
-                            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                                .frame(height: 6)
-                            Color.black
-                            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                                .frame(height: 6)
-                        }
-                    )
                     .onChange(of: appState.keyboardScrollTrigger) { _, _ in
                         if let newID = appState.selectedID {
                             withAnimation(.easeOut(duration: 0.14)) {
@@ -437,7 +466,8 @@ struct MainPanelView: View {
     private func clipCardRows(selectedIDValue: Int64?, compactGrid: Bool) -> some View {
         let snapshot = appState.items
         let total = snapshot.count
-        ForEach(Array(snapshot.enumerated()), id: \.element.id) { idx, item in
+        ForEach(snapshot) { item in
+            let idx = appState.index(of: item.id) ?? 0
             let isSelected = selectedIDValue == item.id
             let nextSelected = (idx + 1 < total) && (snapshot[idx + 1].id == selectedIDValue)
             ClipCardView(
@@ -453,6 +483,7 @@ struct MainPanelView: View {
                 onConfirm: { plainOnly in appState.confirmSelection(asPlainTextOnly: plainOnly, clickedID: item.id) },
                 onTogglePin: { appState.togglePin(item) },
                 onToggleFavorite: { appState.toggleFavorite(item) },
+                onRevealInFinder: item.kind == .file ? { appState.revealInFinder(item) } : nil,
                 onDelete: { appState.deleteSelectedOrItem(item) }
             )
             .id(item.id)

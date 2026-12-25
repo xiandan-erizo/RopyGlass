@@ -7,6 +7,10 @@ struct RopyGlassMain {
     private static let delegate = AppDelegate()
 
     static func main() {
+        if CommandLine.arguments.contains("--ocr-worker") {
+            OCRWorkerMain.run()
+            return
+        }
         let app = NSApplication.shared
         app.delegate = Self.delegate
         app.setActivationPolicy(.accessory)
@@ -81,6 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         appState?.monitor?.stop()
+        appState?.monitor?.shutdownOCRWorker()
         guard let appState else { return .terminateNow }
         appState.afterPendingWrites { sender.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
@@ -154,6 +159,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case "f":
                     if let selected = state.selectedItem { state.toggleFavorite(selected) }
                     return nil
+                case "r":
+                    if let selected = state.selectedItem, selected.kind == .file {
+                        state.revealInFinder(selected)
+                        return nil
+                    }
                 default:
                     break
                 }

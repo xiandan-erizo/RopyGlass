@@ -154,7 +154,22 @@ struct HistoryTests {
         let item = try #require(history.db.fetchClips(SearchCriteria()).first)
         let result = try await BoundedPreviewLoader.load(database: history.db, item: item)
         guard case .binaryFileMeta = result else { Issue.record("Expected metadata only"); return }
-        let paste = try await PasteService.prepare(item: item, database: history.db, plainOnly: false)
-        guard case .files([path], nil) = paste else { Issue.record("Expected file URL without pixels"); return }
+        await #expect(throws: HistoryError.self) {
+            _ = try await PasteService.prepare(item: item, database: history.db, plainOnly: false)
+        }
+        let plain = try await PasteService.prepare(item: item, database: history.db, plainOnly: true)
+        guard case .text(path, nil) = plain else { Issue.record("Expected plain path fallback"); return }
+    }
+
+    @Test func walCheckpointTruncatesLogAfterWrites() throws {
+        let history = try TestHistory()
+        for i in 0..<25 {
+            try history.add("checkpoint-entry-\(i)-" + String(repeating: "z", count: 512))
+        }
+        let walURL = history.root.appending(path: "history.sqlite3-wal")
+        history.db.checkpointIfNeeded()
+        let walSize = (try? walURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        #expect(walSize == 0)
+        #expect(try history.db.fetchClips(SearchCriteria()).count == 25)
     }
 }

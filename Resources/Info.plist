@@ -19,14 +19,20 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.0.1</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>RopyGlass 需要访问“桌面”文件夹权限，以便将桌面中的文件写回系统剪贴板供粘贴使用。</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>RopyGlass 需要访问“文稿”文件夹权限，以便将文稿中的文件写回系统剪贴板供粘贴使用。</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>RopyGlass 需要访问“下载”文件夹权限，以便将下载目录中的文件写回系统剪贴板供粘贴使用。</string>
 </dict>
 </plist>
